@@ -1,0 +1,849 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>レッスン4: RDB Event Store の論理構造と排他制御 — CDM &times; Event Sourcing / CQRS 設計講座</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+  <script src="../assets/quiz.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <nav class="site-nav" aria-label="コースナビゲーション">
+      <a class="nav-brand" href="index.html">CDM &times; Event Sourcing / CQRS 設計講座</a>
+      <div class="nav-links">
+        <a href="index.html">カリキュラム</a>
+        <a href="0001-pure-event-sourcing-fundamentals.html">レッスン1</a>
+        <a href="0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>
+        <a href="0003-stream-boundary-design.html">レッスン3</a>
+        <a href="0004-rdb-event-store-schema-and-concurrency.html" aria-current="page">レッスン4</a>
+        <a href="../reference/glossary.html">用語集</a>
+        <a href="../reference/decision-matrix.html">設計判断マトリクス</a>
+        <a href="../reference/failure-modes.html">障害モード一覧</a>
+      </div>
+    </nav>
+
+    <header class="lesson-header">
+      <div class="meta-badges">
+        <span class="badge badge-accent">Phase 1: 基盤モデルと Write 側</span>
+        <span class="badge badge-accent">Lesson 04 / 16</span>
+        <span class="badge">所要 20〜30分</span>
+        <span class="badge badge-warm">基準: PostgreSQL &times; FINOS CDM 6.34.0</span>
+      </div>
+      <h1>RDB Event Store の論理構造と排他制御</h1>
+      <p class="lesson-subtitle"><a href="0003-stream-boundary-design.html">レッスン3</a> で決めたストリーム境界を、PostgreSQL 基準の RDB Event Store へどう落とし込むかを整理します。中核テーブルの論理構造、<code>UNIQUE(stream_id, stream_version)</code> による楽観ロック、FINOS CDM の <code>previousWorkflowStep</code> 連鎖との責務分担、そして JSONB と正規化のハイブリッド判断軸を扱います。</p>
+    </header>
+
+    <div class="goal-box">
+      <div class="goal-label">このレッスンで得る1つの確かな前進</div>
+      <p><strong>PostgreSQL 基準の RDB Event Store が持つ論理構造（2つの順序軸と一意制約による楽観ロック）の仕組み</strong>を説明でき、<strong>FINOS CDM の <code>previousWorkflowStep</code> と <code>stream_version</code> の責務分担</strong>および<strong>「昇格カラム＋不変 JSONB」ハイブリッド設計の判断軸</strong>を根拠つきで選択できる。</p>
+    </div>
+
+    <!-- Section 1 -->
+    <section>
+      <h2><span class="section-num">01</span>RDB Event Store の論理構造と2つの順序軸</h2>
+      <p>
+        専用製品を使わず PostgreSQL のような汎用 RDB で Event Store を構成する場合でも、Write 側に必要な論理構造は驚くほど簡潔です<span class="citation"><a href="#ref-4">[4]</a></span>。基本となるのは、すべての不変イベントを追記専用で格納する <strong><code>events</code> テーブル</strong>と、必要に応じて併用するストリーム管理用の <strong><code>streams</code> メタテーブル</strong>の2つです。
+      </p>
+
+      <div class="model-sketch" aria-label="RDB Event Store の論理構造（概念スキーマ）">streams（ストリーム管理テーブル：任意・実務でよく併用）
+  ├── stream_id          : ストリーム識別子（主キー。例: trade:Child-A / workflow:Comp-9）
+  ├── stream_type        : ストリーム種別（例: trade / compression-workflow）
+  ├── current_version    : 現在の最新 stream_version（0 起点で追記ごとに増加）
+  └── created_at         : ストリーム作成日時
+
+events（不変イベントログ：Event Store の本体・追記専用）
+  ├── global_position    : 全ストリーム横断の単調増加連番（主キー／BIGINT IDENTITY 等）
+  ├── stream_id          : 所属ストリーム識別子（NOT NULL）
+  ├── stream_version     : ストリーム内の 1 起点連番（NOT NULL）
+  ├── event_id           : イベント一意識別子（UNIQUE。CDM WorkflowStep のキーや冪等キーに対応）
+  ├── previous_step_id   : CDM previousWorkflowStep の参照キー（昇格カラム・任意）
+  ├── event_type         : イベント種別（例: WorkflowStepProposed / BusinessEventCommitted）
+  ├── cdm_version        : CDM スキーマバージョン（例: 6.34.0。将来の進化対応用）
+  ├── payload            : WorkflowStep 一式の不変ドキュメント（JSONB）
+  ├── metadata           : 相関 ID・原因 ID・操作主体・取り込み元等の付帯情報（JSONB）
+  └── created_at         : 永続化日時
+  ※ 必須の一意制約：UNIQUE (stream_id, stream_version)</div>
+
+      <p>
+        この論理構造には、目的が異なる<strong>2つの順序軸</strong>が同居しています。設計レビューで混同されやすいため、役割を明確に切り分けておく必要があります<span class="citation"><a href="#ref-4">[4]</a></span><span class="citation"><a href="#ref-6">[6]</a></span>。
+      </p>
+
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 22%;">順序軸</th>
+              <th style="width: 28%;">対象範囲と採番単位</th>
+              <th style="width: 26%;">主な利用者</th>
+              <th style="width: 24%;">設計上の性質</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>stream_version</code><br>（ストリーム内順序）</th>
+              <td>同一 <code>stream_id</code> 内だけで <code>1, 2, 3&hellip;</code> と連続増加する。</td>
+              <td><strong>Write 側</strong>（Load 時の状態復元、Append 時の楽観ロック条件）</td>
+              <td>ストリーム単位で欠番のない厳密な連番。整合性境界と1対1で対応する。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>global_position</code><br>（全ストリーム横断順）</th>
+              <td>Event Store 全体を通して1本の連番（PostgreSQL のシーケンス／Identity）で採番する。</td>
+              <td><strong>Read 側</strong>（非同期 Projection のポーリング起点・Checkpoint 記録）</td>
+              <td>別ストリームのイベントも含めて順次追いつくための基準点。ロールバック等で欠番が生じ得る。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="diagram-figure">
+        <svg viewBox="0 0 980 390" role="img" aria-labelledby="diag-l4-1-title diag-l4-1-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="diag-l4-1-title">RDB Event Store の論理構造と2つの順序軸</title>
+          <desc id="diag-l4-1-desc">左側に streams メタテーブル（trade:Block-1 や trade:Child-A の現在バージョンを管理）、中央に events テーブル（global_position 101 から 104 まで並び、stream_id・stream_version・event_id・payload JSONB を格納）を配置。下段に Write 側が使う stream_version 軸と Read 側が使う global_position 軸の役割の違いを示す。</desc>
+          <defs>
+            <marker id="arrow-l4-1-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f4e5f"/>
+            </marker>
+            <marker id="arrow-l4-1-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#216e4e"/>
+            </marker>
+          </defs>
+
+          <!-- Left: streams meta table -->
+          <rect x="12" y="14" width="234" height="236" rx="8" fill="#f5f2ea" stroke="#b6ae9d" stroke-width="1.4"/>
+          <path d="M 12 22 Q 12 14 20 14 L 238 14 Q 246 14 246 22 L 246 46 L 12 46 Z" fill="#555d58"/>
+          <text x="129" y="35" text-anchor="middle" font-family="monospace" font-size="12" font-weight="700" fill="#ffffff">streams（任意・メタ管理）</text>
+
+          <rect x="22" y="56" width="214" height="26" rx="4" fill="#ece7db" stroke="#d8d2c5" stroke-width="1"/>
+          <text x="30" y="73" font-family="monospace" font-size="10.5" font-weight="700" fill="#1e2320">stream_id</text>
+          <text x="228" y="73" text-anchor="end" font-family="monospace" font-size="10.5" font-weight="700" fill="#1e2320">cur_ver</text>
+
+          <rect x="22" y="88" width="214" height="32" rx="4" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.1"/>
+          <text x="30" y="109" font-family="monospace" font-size="11" fill="#1f4e5f">trade:Block-1</text>
+          <text x="226" y="109" text-anchor="end" font-family="monospace" font-size="11.5" font-weight="700" fill="#1f4e5f">2</text>
+
+          <rect x="22" y="126" width="214" height="32" rx="4" fill="#ffffff" stroke="#216e4e" stroke-width="1.1"/>
+          <text x="30" y="147" font-family="monospace" font-size="11" fill="#216e4e">trade:Child-A</text>
+          <text x="226" y="147" text-anchor="end" font-family="monospace" font-size="11.5" font-weight="700" fill="#216e4e">2</text>
+
+          <rect x="22" y="168" width="214" height="70" rx="5" fill="#fcfbf7" stroke="#d8d2c5" stroke-width="1"/>
+          <text x="30" y="187" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#555d58">置く利点</text>
+          <text x="30" y="206" font-family="sans-serif" font-size="10.5" fill="#555d58">・最新バージョンを1行で保持</text>
+          <text x="30" y="225" font-family="sans-serif" font-size="10.5" fill="#555d58">・終了／アーカイブ状態を管理</text>
+
+          <!-- Connector -->
+          <line x1="246" y1="125" x2="276" y2="125" stroke="#1f4e5f" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-l4-1-ink)"/>
+
+          <!-- Right: events table -->
+          <rect x="280" y="14" width="688" height="236" rx="8" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.6"/>
+          <path d="M 280 22 Q 280 14 288 14 L 960 14 Q 968 14 968 22 L 968 46 L 280 46 Z" fill="#1f4e5f"/>
+          <text x="624" y="35" text-anchor="middle" font-family="monospace" font-size="12" font-weight="700" fill="#ffffff">events（不変の追記専用ログ：全ストリームを論理分割して格納）</text>
+
+          <!-- Column Headers -->
+          <rect x="292" y="56" width="664" height="28" rx="4" fill="#eef4f6" stroke="#bfd2d8" stroke-width="1"/>
+          <text x="342" y="74" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#9e3b24">global_pos</text>
+          <text x="456" y="74" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#1f4e5f">stream_id</text>
+          <text x="562" y="74" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#1f4e5f">stream_ver</text>
+          <text x="668" y="74" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#1e2320">event_type</text>
+          <text x="844" y="74" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#216e4e">payload (JSONB)</text>
+
+          <!-- Row 101 -->
+          <rect x="292" y="90" width="664" height="32" rx="4" fill="#fcfbf7" stroke="#d8d2c5" stroke-width="1"/>
+          <text x="342" y="110" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#9e3b24">101</text>
+          <text x="456" y="110" text-anchor="middle" font-family="monospace" font-size="11" fill="#1f4e5f">trade:Block-1</text>
+          <text x="562" y="110" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#1f4e5f">1</text>
+          <text x="668" y="110" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#1e2320">約定確定</text>
+          <text x="844" y="110" text-anchor="middle" font-family="monospace" font-size="10" fill="#555d58">{ WorkflowStep#1 ... }</text>
+
+          <!-- Row 102 -->
+          <rect x="292" y="128" width="664" height="32" rx="4" fill="#fcfbf7" stroke="#d8d2c5" stroke-width="1"/>
+          <text x="342" y="148" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#9e3b24">102</text>
+          <text x="456" y="148" text-anchor="middle" font-family="monospace" font-size="11" fill="#1f4e5f">trade:Block-1</text>
+          <text x="562" y="148" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#1f4e5f">2</text>
+          <text x="668" y="148" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#1e2320">配分確定</text>
+          <text x="844" y="148" text-anchor="middle" font-family="monospace" font-size="10" fill="#555d58">{ WorkflowStep#2 (A0,B0) }</text>
+
+          <!-- Row 103 -->
+          <rect x="292" y="166" width="664" height="32" rx="4" fill="#eef3f0" stroke="#c2d4c8" stroke-width="1"/>
+          <text x="342" y="186" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#9e3b24">103</text>
+          <text x="456" y="186" text-anchor="middle" font-family="monospace" font-size="11" fill="#216e4e">trade:Child-A</text>
+          <text x="562" y="186" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#216e4e">1</text>
+          <text x="668" y="186" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#1e2320">更改提案</text>
+          <text x="844" y="186" text-anchor="middle" font-family="monospace" font-size="10" fill="#555d58">{ WorkflowStep#3 (prop) }</text>
+
+          <!-- Row 104 -->
+          <rect x="292" y="204" width="664" height="32" rx="4" fill="#eef3f0" stroke="#c2d4c8" stroke-width="1"/>
+          <text x="342" y="224" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#9e3b24">104</text>
+          <text x="456" y="224" text-anchor="middle" font-family="monospace" font-size="11" fill="#216e4e">trade:Child-A</text>
+          <text x="562" y="224" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#216e4e">2</text>
+          <text x="668" y="224" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#1e2320">更改確定</text>
+          <text x="844" y="224" text-anchor="middle" font-family="monospace" font-size="10" fill="#555d58">{ WorkflowStep#4 (prev:#3) }</text>
+
+          <!-- Highlight boxes for the two axes below -->
+          <!-- Axis 1: global_position -->
+          <rect x="12" y="274" width="468" height="102" rx="8" fill="#f7eae6" stroke="#e4c4bc" stroke-width="1.4"/>
+          <text x="28" y="300" font-family="sans-serif" font-size="13" font-weight="700" fill="#9e3b24">軸① global_position（全ストリーム横断順）</text>
+          <text x="28" y="324" font-family="sans-serif" font-size="11.5" fill="#1e2320">・Read 側の非同期 Projection が 101 → 102 → 103 → 104 と順に読む基準</text>
+          <text x="28" y="346" font-family="sans-serif" font-size="11.5" fill="#1e2320">・「どこまで反映済みか」を Checkpoint として記録する</text>
+          <text x="28" y="366" font-family="sans-serif" font-size="10.5" fill="#781f1e">※ 並行トランザクションの採番順とコミット順のズレはレッスン7で対処</text>
+
+          <!-- Axis 2: (stream_id, stream_version) -->
+          <rect x="500" y="274" width="468" height="102" rx="8" fill="#eef4f6" stroke="#bfd2d8" stroke-width="1.4"/>
+          <text x="516" y="300" font-family="sans-serif" font-size="13" font-weight="700" fill="#1f4e5f">軸② UNIQUE (stream_id, stream_version)（ストリーム内順序）</text>
+          <text x="516" y="324" font-family="sans-serif" font-size="11.5" fill="#1e2320">・Write 側が対象1ストリームの v1, v2… を復元する読み込み順</text>
+          <text x="516" y="346" font-family="sans-serif" font-size="11.5" fill="#1e2320">・同一ストリームの同じバージョンへの同時追記を拒否する楽観ロックの要</text>
+          <text x="516" y="366" font-family="sans-serif" font-size="10.5" fill="#1f4e5f">※ PostgreSQL は UNIQUE 制約に対して一意 B-tree インデックスを自動生成</text>
+
+          <!-- Connecting arrows from columns to axis boxes -->
+          <path d="M 342 238 L 342 260 L 246 260 L 246 271" fill="none" stroke="#9e3b24" stroke-width="1.6" stroke-dasharray="4 2"/>
+          <path d="M 510 238 L 510 260 L 734 260 L 734 271" fill="none" stroke="#1f4e5f" stroke-width="1.6" stroke-dasharray="4 2"/>
+        </svg>
+        <figcaption>図1：PostgreSQL 基準の RDB Event Store 論理構造。全ストリームのイベントが1つの <code>events</code> テーブルに追記される一方、Read 側のポーリング基準となる <code>global_position</code>（軸①）と、Write 側のストリーム内順序・楽観ロックを担う <code>UNIQUE(stream_id, stream_version)</code>（軸②）が明確に分担されている。</figcaption>
+      </figure>
+
+      <div class="callout callout-warn">
+        <div class="callout-title">先取りメモ：<code>global_position</code> のシーケンスと可視性ギャップ</div>
+        <p>
+          PostgreSQL のシーケンス（<code>BIGINT GENERATED ALWAYS AS IDENTITY</code> 等）はトランザクションのロールバックで戻らないため欠番が生じ得ます。また、先に <code>105</code> を採番したトランザクションが遅れてコミットし、後から <code>106</code> を採番したトランザクションが先にコミットすると、Read 側ポーラーが <code>106</code> を読んだ時点で未可視の <code>105</code> を読み飛ばす罠（トランザクション可視性ギャップ）が起きます<span class="citation"><a href="#ref-6">[6]</a></span>。Write 側の設計段階では<strong>「<code>global_position</code> は欠番やコミット順との一時的逆転が起こり得る」</strong>と認識しておくことが重要で、Read 側の具体的な回避策は<strong>レッスン7</strong>で詳しく扱います。
+        </p>
+      </div>
+    </section>
+
+    <!-- Section 2 -->
+    <section>
+      <h2><span class="section-num">02</span><code>UNIQUE(stream_id, stream_version)</code> による楽観ロックの仕組み</h2>
+      <p>
+        レッスン3で確認したコマンド処理「<strong>Load &rarr; Decide &rarr; Append</strong>」において、同じストリーム（例：<code>trade:Child-A</code>）へ2つの業務リクエストが同時に届いたとき、なぜ RDB の一意制約が不可欠になるのでしょうか。
+      </p>
+
+      <h3>アプリ側の事前チェックだけでは防げない（レースコンディション）</h3>
+      <p>
+        もし <code>UNIQUE(stream_id, stream_version)</code> 制約を置かず、アプリケーション側で「まず <code>SELECT MAX(stream_version)</code> を読み、想定通り <code>2</code> なら <code>3</code> を <code>INSERT</code> する」と実装したとします。トランザクション A とトランザクション B が同時刻に <code>SELECT</code> を実行すると、PostgreSQL の MVCC（Multi-Version Concurrency Control）は読み取り同士をブロックしないため<span class="citation"><a href="#ref-2">[2]</a></span>、<strong>両方が「現在バージョンは <code>2</code> である」と判断して <code>INSERT</code> へ進みます</strong>。結果として、同じ <code>v3</code> が二重に書き込まれるか、先行トランザクションが確定した状態遷移を無視した不整合イベントが混入します（Lost Update）。
+      </p>
+
+      <h3>PostgreSQL の一意制約が最終防衛線になる仕組み</h3>
+      <p>
+        PostgreSQL で <code>UNIQUE(stream_id, stream_version)</code> を定義すると、内部に一意 B-tree インデックスが自動生成されます<span class="citation"><a href="#ref-1">[1]</a></span>。この制約がある状態で2つの並行トランザクションが同じ <code>(trade:Child-A, 3)</code> を同時に <code>INSERT</code> しようとすると、次の手順で直列化・競合検知が行われます<span class="citation"><a href="#ref-2">[2]</a></span><span class="citation"><a href="#ref-5">[5]</a></span>。
+      </p>
+      <ol>
+        <li><strong>先着トランザクション（処理 A）</strong>が <code>(trade:Child-A, 3)</code> の書き込みを開始する。</li>
+        <li><strong>後発トランザクション（処理 B）</strong>も <code>(trade:Child-A, 3)</code> を書き込もうとするが、一意インデックス上で同一キーの未確定エントリを検知し、処理 A のコミットまたはロールバックまで待機する。</li>
+        <li>処理 A がコミットすると、処理 B は即座に<strong>一意制約違反エラー</strong>（PostgreSQL エラーコード <code>23505</code>）を受け取ってロールバックされる（処理 A がロールバックした場合は処理 B が成功する）。</li>
+      </ol>
+      <p>
+        なお <code>streams</code> テーブルを併用する構成では、Append トランザクション内で <code>UPDATE streams SET current_version = 3 WHERE stream_id = 'trade:Child-A' AND current_version = 2</code> のように条件付き更新を行い、更新件数 <code>0</code> 件なら競合とみなす方法も組み合わされます<span class="citation"><a href="#ref-4">[4]</a></span>。いずれの場合も、テーブル全体のロックや重い <code>SERIALIZABLE</code> 分離レベルを使わず、<strong>同一ストリームの末尾書き込みだけ</strong>を低コストに直列化できます<span class="citation"><a href="#ref-5">[5]</a></span>。
+      </p>
+
+      <figure class="diagram-figure">
+        <svg viewBox="0 0 980 420" role="img" aria-labelledby="diag-l4-2-title diag-l4-2-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="diag-l4-2-title">UNIQUE(stream_id, stream_version) による並行書き込み競合検知と再試行フロー</title>
+          <desc id="diag-l4-2-desc">時間軸に沿って左にトランザクション A（金利改定）、中央に PostgreSQL Event Store（UNIQUE制約）、右にトランザクション B（一部解約）を配置。両方が同じ v2 を Load して Decide したのち v3 を同時 Append する。処理 A が先着でコミットし、処理 B は一意制約違反 23505 で拒否される。その後 処理 B は無条件に v4 を書くのではなく、最新の v3 を再 Load し Decide で不変条件を再検証してから v4 を追記する。</desc>
+          <defs>
+            <marker id="arrow-l4-2-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f4e5f"/>
+            </marker>
+            <marker id="arrow-l4-2-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#216e4e"/>
+            </marker>
+            <marker id="arrow-l4-2-ng" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#a62c2b"/>
+            </marker>
+          </defs>
+
+          <!-- Column Headers -->
+          <rect x="16" y="14" width="260" height="44" rx="7" fill="#e6f4ed" stroke="#216e4e" stroke-width="1.4"/>
+          <text x="146" y="34" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#164933">トランザクション A（先着）</text>
+          <text x="146" y="50" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#216e4e">例：Child-A の条件変更</text>
+
+          <rect x="336" y="14" width="308" height="44" rx="7" fill="#eef4f6" stroke="#1f4e5f" stroke-width="1.5"/>
+          <text x="490" y="34" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#1f4e5f">PostgreSQL Event Store</text>
+          <text x="490" y="50" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#1f4e5f">UNIQUE (stream_id, stream_version)</text>
+
+          <rect x="704" y="14" width="260" height="44" rx="7" fill="#f7eae6" stroke="#9e3b24" stroke-width="1.4"/>
+          <text x="834" y="34" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#781f1e">トランザクション B（後発）</text>
+          <text x="834" y="50" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#9e3b24">例：Child-A の一部解約</text>
+
+          <!-- Vertical Lifelines -->
+          <line x1="146" y1="58" x2="146" y2="404" stroke="#c2d4c8" stroke-width="1.6" stroke-dasharray="5 4"/>
+          <line x1="490" y1="58" x2="490" y2="404" stroke="#bfd2d8" stroke-width="1.8" stroke-dasharray="5 4"/>
+          <line x1="834" y1="58" x2="834" y2="404" stroke="#e4c4bc" stroke-width="1.6" stroke-dasharray="5 4"/>
+
+          <!-- Phase 1: Concurrent Load -->
+          <rect x="364" y="72" width="252" height="28" rx="14" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.1"/>
+          <text x="490" y="90" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f4e5f">現在の末尾: trade:Child-A = v2</text>
+
+          <line x1="364" y1="86" x2="262" y2="86" stroke="#1f4e5f" stroke-width="1.6" marker-end="url(#arrow-l4-2-ink)"/>
+          <line x1="616" y1="86" x2="718" y2="86" stroke="#1f4e5f" stroke-width="1.6" marker-end="url(#arrow-l4-2-ink)"/>
+
+          <rect x="26" y="70" width="232" height="58" rx="5" fill="#ffffff" stroke="#216e4e" stroke-width="1.2"/>
+          <text x="142" y="92" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1e2320">1. Load（v2） → Decide</text>
+          <text x="142" y="114" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#555d58">expected_version = 2</text>
+
+          <rect x="722" y="70" width="232" height="58" rx="5" fill="#ffffff" stroke="#9e3b24" stroke-width="1.2"/>
+          <text x="838" y="92" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1e2320">1. Load（v2） → Decide</text>
+          <text x="838" y="114" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#555d58">expected_version = 2</text>
+
+          <!-- Phase 2: Concurrent Append at v3 -->
+          <line x1="146" y1="158" x2="356" y2="158" stroke="#216e4e" stroke-width="2" marker-end="url(#arrow-l4-2-ok)"/>
+          <rect x="172" y="136" width="164" height="20" rx="4" fill="#e6f4ed"/>
+          <text x="254" y="150" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#164933">INSERT (Child-A, v3)</text>
+
+          <line x1="834" y1="176" x2="624" y2="176" stroke="#a62c2b" stroke-width="2" marker-end="url(#arrow-l4-2-ng)"/>
+          <rect x="646" y="154" width="164" height="20" rx="4" fill="#faeaea"/>
+          <text x="728" y="168" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#781f1e">INSERT (Child-A, v3)</text>
+
+          <!-- DB Resolution Box -->
+          <rect x="360" y="140" width="260" height="86" rx="6" fill="#fcfbf7" stroke="#1f4e5f" stroke-width="1.4"/>
+          <text x="490" y="162" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f4e5f">一意インデックス上で衝突検知</text>
+          <text x="490" y="184" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#164933">・処理 A：v3 を先着確保 → COMMIT 成功</text>
+          <text x="490" y="206" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#a62c2b">・処理 B：処理 A 確定待ち → 制約違反 23505</text>
+
+          <!-- Results back -->
+          <line x1="360" y1="208" x2="254" y2="208" stroke="#216e4e" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-l4-2-ok)"/>
+          <rect x="44" y="192" width="206" height="32" rx="5" fill="#e6f4ed" stroke="#216e4e" stroke-width="1.2"/>
+          <text x="147" y="212" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#164933">成功（v3 確定）</text>
+
+          <line x1="620" y1="208" x2="722" y2="208" stroke="#a62c2b" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-l4-2-ng)"/>
+          <rect x="726" y="192" width="228" height="36" rx="5" fill="#faeaea" stroke="#a62c2b" stroke-width="1.3"/>
+          <text x="840" y="214" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#781f1e">競合エラー（ロールバック）</text>
+
+          <!-- Phase 3: Proper Retry -->
+          <rect x="652" y="250" width="312" height="94" rx="6" fill="#fffaf8" stroke="#9e3b24" stroke-width="1.3"/>
+          <text x="808" y="272" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#781f1e">正しい再試行手順（または 409 Conflict 返却）</text>
+          <text x="666" y="294" font-family="sans-serif" font-size="11" fill="#1e2320">1. 最新ストリーム（v1〜v3）を再 Load する</text>
+          <text x="666" y="314" font-family="sans-serif" font-size="11" fill="#1e2320">2. v3 反映後の状態で Decide をやり直す</text>
+          <text x="666" y="334" font-family="sans-serif" font-size="10.5" fill="#9e3b24">※ 無条件に v4 へ番号だけ上げて再挿入しない</text>
+
+          <line x1="726" y1="366" x2="624" y2="366" stroke="#216e4e" stroke-width="2" marker-end="url(#arrow-l4-2-ok)"/>
+          <rect x="730" y="352" width="224" height="30" rx="5" fill="#e6f4ed" stroke="#216e4e" stroke-width="1.2"/>
+          <text x="842" y="371" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#164933">不変条件 OK → v4 追記</text>
+
+          <rect x="364" y="350" width="252" height="32" rx="6" fill="#e6f4ed" stroke="#216e4e" stroke-width="1.3"/>
+          <text x="490" y="370" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#164933">v4 確定（整合性を保って直列化）</text>
+        </svg>
+        <figcaption>図2：<code>UNIQUE(stream_id, stream_version)</code> による並行 Append の競合検知。衝突したトランザクション B は、番号だけ繰り上げて再挿入するのではなく、必ず最新の <code>v3</code> を再 Load して不変条件（Decide）を再評価するか、呼び出し元へ競合エラーを返す。</figcaption>
+      </figure>
+
+      <h3>競合時の2つの振る舞いと、悲観ロックとの使い分け</h3>
+      <p>
+        一意制約違反を検知したときの対応には、<strong>① 内部リトライ</strong>（最新ストリームを再 Load して Decide から再評価し、不変条件がまだ成り立つなら新バージョンで Append）と、<strong>② 呼び出し元への競合返却</strong>（API の <code>ETag</code> / <code>If-Match</code> 等と組み合わせ、画面上のオペレータが古い版を見て承認しようとした場合は <code>409 Conflict</code> を返して再確認を促す）の2パターンがあります<span class="citation"><a href="#ref-5">[5]</a></span>。特に承認・却下のように人間の意思決定が伴う業務では、裏側で自動リトライすると「見ていた条件と違う内容へ承認してしまう」リスクがあるため、②の設計判断が重要です。
+      </p>
+
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 20%;">排他制御方式</th>
+              <th style="width: 30%;">仕組み</th>
+              <th style="width: 25%;">向いている場面</th>
+              <th style="width: 25%;">主な注意点</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">楽観ロック<br>（推奨基本形）</th>
+              <td><code>UNIQUE(stream_id, stream_version)</code>（＋必要に応じて <code>streams.current_version</code> 条件更新）で書き込み時に衝突検知<span class="citation"><a href="#ref-4">[4]</a></span><span class="citation"><a href="#ref-5">[5]</a></span>。</td>
+              <td>通常の単一ストリーム更新。異なる取引ストリーム同士が高い並行度で動く環境。</td>
+              <td>衝突が頻発する場合は、ロック強化ではなくストリーム境界が広すぎないか見直す（レッスン3）。</td>
+            </tr>
+            <tr>
+              <th scope="row">悲観ロック<br>（行ロック／Advisory Lock）</th>
+              <td>読み込み前に <code>streams</code> 行の <code>SELECT ... FOR UPDATE</code> や PostgreSQL のトランザクション単位 Advisory Lock で先行待機させる。</td>
+              <td>同一ストリームへの高頻度な連続書き込みが避けられず、再 Load＋再計算コストを抑えたい局所場面。</td>
+              <td>待機時間の増加や、複数ストリームを跨ぐロック順序ミスによるデッドロックのリスクが増す。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Section 3 -->
+    <section>
+      <h2><span class="section-num">03</span>FINOS CDM の <code>previousWorkflowStep</code> 連鎖と <code>stream_version</code> の責務分担</h2>
+      <p>
+        ここからが FINOS CDM 6.34.0 の Fat Event 方式に固有の設計論点です。Event Store の <code>stream_version</code> と、CDM の <code>WorkflowStep.previousWorkflowStep</code>（<code>[metadata reference]</code>, <code>0..1</code>）<span class="citation"><a href="#ref-7">[7]</a></span>は、どちらも「前のステップと次を繋ぐ」ように見えるため、<strong>「<code>stream_version</code> があれば <code>previousWorkflowStep</code> の整合性は自動で守られるのではないか」</strong>あるいは逆に<strong>「<code>previousWorkflowStep</code> があるから <code>stream_version</code> は不要ではないか」</strong>という誤解が生じやすい箇所です。
+      </p>
+      <p>
+        結論から言うと、<strong>両者は目的も粒度も異なるため、どちらか一方へ統合できず、明確に責務を分担させる必要があります</strong>。
+      </p>
+
+      <h3>なぜ <code>stream_version</code> と <code>previousWorkflowStep</code> は一致しないのか</h3>
+      <ul>
+        <li><strong>理由1：1本の取引ストリーム内に複数の独立した業務ワークフローが時系列で並ぶ</strong>。たとえば <code>trade:Child-A</code> のストリームに、<code>v1</code> 金利改定の提案（<code>prev: なし</code>）&rarr; <code>v2</code> 金利改定の確定（<code>prev: v1</code>）&rarr; <code>v3</code> 一部解約の提案（<code>prev: なし</code>）&rarr; <code>v4</code> 一部解約の確定（<code>prev: v3</code>）と積まれるケースを考えます。<code>v3</code> の直前物理イベントは <code>v2</code> ですが、<code>v3</code> は新しい業務ワークフローの開始なので <code>previousWorkflowStep</code> は <code>v2</code> を指しません。</li>
+        <li><strong>理由2：同じストリーム上で交渉・承認が入り組むことがある</strong>。たとえば「条件変更の提案（<code>v3</code>）」が承認待ちの間に、緊急の別イベントや訂正ステップが <code>v4</code> として挟まる場合、<code>v5</code>（<code>v3</code> に対する承認・確定）の <code>previousWorkflowStep</code> は直前の <code>v4</code> ではなく <code>v3</code> を指します。</li>
+        <li><strong>理由3：逆に、<code>TradeState</code> の連続性（鎖②）は別ストリームを跨ぐ</strong>。<a href="0003-stream-boundary-design.html">レッスン3</a>で整理した通り、Allocation 後の子取引 <code>trade:Child-A</code> の初回イベント（<code>v1</code>）は、<code>previousWorkflowStep</code> ではなく <code>BusinessEvent.instruction[].before</code> の <code>TradeState</code> 参照で親ブロック（<code>trade:Block-1</code>）の <code>after</code>（<code>A0</code>）と繋がります。</li>
+      </ul>
+
+      <figure class="diagram-figure">
+        <svg viewBox="0 0 980 355" role="img" aria-labelledby="diag-l4-3-title diag-l4-3-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="diag-l4-3-title">1ストリーム内の stream_version（物理連番）と previousWorkflowStep（業務ワークフローの鎖①）・before 参照（鎖②）の対比</title>
+          <desc id="diag-l4-3-desc">上段に親ストリーム trade:Block-1 の配分確定ステップ（after: A0）を置き、下段に子ストリーム trade:Child-A の v1 から v4 までを並べる。stream_version は v1→v2→v3→v4 と常に切れ目なく連続する一方、previousWorkflowStep（鎖①）は v2→v1、v4→v3 のように各業務ワークフロー単位で閉じた単線連鎖となり、v3 の prev は空である。また v2 と v4 の取引状態遷移（鎖②）は親の A0 から A1、A2 へと繋がる。</desc>
+          <defs>
+            <marker id="arrow-l4-3-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f4e5f"/>
+            </marker>
+            <marker id="arrow-l4-3-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#216e4e"/>
+            </marker>
+            <marker id="arrow-l4-3-warm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#9e3b24"/>
+            </marker>
+          </defs>
+
+          <!-- Top: Parent Stream Reference -->
+          <rect x="20" y="14" width="380" height="58" rx="7" fill="#eef4f6" stroke="#1f4e5f" stroke-width="1.4"/>
+          <text x="34" y="36" font-family="monospace" font-size="11" font-weight="700" fill="#1f4e5f">別ストリーム: trade:Block-1 (v2 配分確定)</text>
+          <rect x="34" y="44" width="166" height="20" rx="10" fill="#ffffff" stroke="#216e4e" stroke-width="1.1"/>
+          <text x="117" y="58" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#216e4e">after: TradeState(A0)</text>
+          <text x="212" y="58" font-family="sans-serif" font-size="10.5" fill="#555d58">← 子取引の初期状態</text>
+
+          <!-- Legend on top right -->
+          <rect x="424" y="14" width="536" height="58" rx="7" fill="#f5f2ea" stroke="#d8d2c5" stroke-width="1.2"/>
+          <text x="440" y="36" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1e2320">3つの接続線の違い（混同しない）</text>
+          <line x1="440" y1="54" x2="472" y2="54" stroke="#1f4e5f" stroke-width="2" marker-end="url(#arrow-l4-3-ink)"/>
+          <text x="480" y="58" font-family="sans-serif" font-size="11" fill="#1f4e5f">stream_version（物理連番）</text>
+          <line x1="636" y1="54" x2="668" y2="54" stroke="#9e3b24" stroke-width="2" marker-end="url(#arrow-l4-3-warm)"/>
+          <text x="676" y="58" font-family="sans-serif" font-size="11" fill="#9e3b24">previousWorkflowStep（鎖①）</text>
+          <line x1="844" y1="54" x2="874" y2="54" stroke="#216e4e" stroke-width="2" stroke-dasharray="4 2" marker-end="url(#arrow-l4-3-ok)"/>
+          <text x="880" y="58" font-family="sans-serif" font-size="11" fill="#216e4e">before（鎖②）</text>
+
+          <!-- Main Stream Box: trade:Child-A -->
+          <rect x="20" y="102" width="940" height="238" rx="9" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.6"/>
+          <path d="M 20 110 Q 20 102 28 102 L 320 102 Q 328 102 328 110 L 328 130 L 20 130 Z" fill="#1f4e5f"/>
+          <text x="32" y="121" font-family="monospace" font-size="11.5" font-weight="700" fill="#ffffff">STREAM: trade:Child-A（1ストリーム内の4イベント）</text>
+
+          <!-- Workflow Group 1 Bracket -->
+          <rect x="34" y="142" width="438" height="148" rx="6" fill="#fcfbf7" stroke="#d8d2c5" stroke-width="1.2" stroke-dasharray="4 3"/>
+          <text x="48" y="162" font-family="sans-serif" font-size="11" font-weight="700" fill="#9e3b24">業務ワークフロー A：金利改定（prev はこの中で完結）</text>
+
+          <!-- Workflow Group 2 Bracket -->
+          <rect x="506" y="142" width="438" height="148" rx="6" fill="#fcfbf7" stroke="#d8d2c5" stroke-width="1.2" stroke-dasharray="4 3"/>
+          <text x="520" y="162" font-family="sans-serif" font-size="11" font-weight="700" fill="#9e3b24">業務ワークフロー B：一部解約（v3 の prev は空＝新規開始）</text>
+
+          <!-- Card v1 -->
+          <rect x="46" y="176" width="184" height="98" rx="6" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.3"/>
+          <text x="138" y="196" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f4e5f">v1 : Step#10</text>
+          <text x="138" y="216" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1e2320">金利改定・提案</text>
+          <text x="138" y="236" text-anchor="middle" font-family="monospace" font-size="10" fill="#555d58">proposedEvent</text>
+          <text x="138" y="256" text-anchor="middle" font-family="monospace" font-size="10" fill="#9e3b24">prev: null（開始）</text>
+
+          <!-- Card v2 -->
+          <rect x="274" y="176" width="184" height="98" rx="6" fill="#e6eff2" stroke="#1f4e5f" stroke-width="1.4"/>
+          <text x="366" y="196" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f4e5f">v2 : Step#11</text>
+          <text x="366" y="216" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1e2320">金利改定・確定</text>
+          <text x="366" y="236" text-anchor="middle" font-family="monospace" font-size="10" fill="#216e4e">before:A0 → after:A1</text>
+          <text x="366" y="256" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#9e3b24">prev: Step#10</text>
+
+          <!-- Card v3 -->
+          <rect x="518" y="176" width="184" height="98" rx="6" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.3"/>
+          <text x="610" y="196" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f4e5f">v3 : Step#12</text>
+          <text x="610" y="216" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1e2320">一部解約・提案</text>
+          <text x="610" y="236" text-anchor="middle" font-family="monospace" font-size="10" fill="#555d58">proposedEvent</text>
+          <text x="610" y="256" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#9e3b24">prev: null（新規開始）</text>
+
+          <!-- Card v4 -->
+          <rect x="746" y="176" width="184" height="98" rx="6" fill="#e6eff2" stroke="#1f4e5f" stroke-width="1.4"/>
+          <text x="838" y="196" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f4e5f">v4 : Step#13</text>
+          <text x="838" y="216" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1e2320">一部解約・確定</text>
+          <text x="838" y="236" text-anchor="middle" font-family="monospace" font-size="10" fill="#216e4e">before:A1 → after:A2</text>
+          <text x="838" y="256" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#9e3b24">prev: Step#12</text>
+
+          <!-- previousWorkflowStep arrows (Red, pointing back within each workflow) -->
+          <line x1="274" y1="252" x2="234" y2="252" stroke="#9e3b24" stroke-width="2" marker-end="url(#arrow-l4-3-warm)"/>
+          <text x="254" y="245" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#9e3b24">prev</text>
+
+          <line x1="746" y1="252" x2="706" y2="252" stroke="#9e3b24" stroke-width="2" marker-end="url(#arrow-l4-3-warm)"/>
+          <text x="726" y="245" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#9e3b24">prev</text>
+
+          <!-- Cross-stream before -> A0 arrow (Green dashed) -->
+          <path d="M 366 176 L 366 86 L 117 86 L 117 68" fill="none" stroke="#216e4e" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrow-l4-3-ok)"/>
+          <rect x="196" y="76" width="136" height="19" rx="9" fill="#ffffff" stroke="#216e4e" stroke-width="1"/>
+          <text x="264" y="89" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#216e4e">before → 親の A0</text>
+
+          <!-- In-stream before A1 -> A1 arrow (Green dashed across v2 and v4) -->
+          <path d="M 838 176 L 838 122 L 392 122 L 392 172" fill="none" stroke="#216e4e" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arrow-l4-3-ok)"/>
+          <rect x="536" y="112" width="148" height="19" rx="9" fill="#ffffff" stroke="#216e4e" stroke-width="1"/>
+          <text x="610" y="125" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#216e4e">before → v2 の A1</text>
+
+          <!-- Bottom continuous stream_version bar -->
+          <line x1="60" y1="316" x2="914" y2="316" stroke="#1f4e5f" stroke-width="2.2" marker-end="url(#arrow-l4-3-ink)"/>
+          <rect x="312" y="303" width="356" height="25" rx="12" fill="#eef4f6" stroke="#1f4e5f" stroke-width="1.2"/>
+          <text x="490" y="320" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f4e5f">stream_version：v1 → v2 → v3 → v4（切れ目なく直列化）</text>
+        </svg>
+        <figcaption>図3：1本の取引ストリーム <code>trade:Child-A</code> の中で、物理連番の <code>stream_version</code>（下段・青）は <code>v1 &rarr; v2 &rarr; v3 &rarr; v4</code> と切れ目なく進むが、CDM の <code>previousWorkflowStep</code>（赤・鎖①）は業務ワークフロー単位で閉じており <code>v3</code> の <code>prev</code> は空になる。また <code>before</code> &rarr; <code>after</code>（緑破線・鎖②）は初回更新時に別ストリームの親（<code>A0</code>）を参照する。</figcaption>
+      </figure>
+
+      <h3>二重管理の正しい責務分担</h3>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 24%;">守るべき整合性</th>
+              <th style="width: 22%;">担当レイヤー</th>
+              <th style="width: 54%;">具体的な担保方法と注意点</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">並行書き込みの直列化・Lost Update 防止</th>
+              <td><strong>RDB 制約</strong><br>（ストレージ層）</td>
+              <td><code>UNIQUE(stream_id, stream_version)</code> により、同一期待バージョンからの同時追記を物理的に拒否する。</td>
+            </tr>
+            <tr>
+              <th scope="row">同一ステップの重複保存防止（リトライ冪等性）</th>
+              <td><strong>RDB 制約</strong><br>（ストレージ層）</td>
+              <td><code>UNIQUE(event_id)</code>（または <code>workflow_step_id</code> の一意制約）を設け、通信再送などで同じ <code>WorkflowStep</code> が2回追記される事故を防ぐ。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>previousWorkflowStep</code> の業務的妥当性</th>
+              <td><strong>アプリ Decide 層</strong><br>（ドメイン層）</td>
+              <td>Load したストリーム内で「参照先の先行ステップが存在するか」「すでに確定・却下されたステップへの二重承認ではないか」を検証する。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>previous_step_id</code> への一意制約の是非</th>
+              <td><strong>業務仕様に依存</strong><br>（慎重判断）</td>
+              <td>「1つの先行ステップから必ず単一の次ステップしか許さない」業務なら NULL を除く部分一意インデックス（<code>WHERE previous_step_id IS NOT NULL</code>）で補強できる<span class="citation"><a href="#ref-1">[1]</a></span>。ただし複数当事者の並行承認や再提案分岐を許す設計では正当な書き込みまで弾くため、一律には貼らない。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout callout-cdm">
+        <div class="callout-title">レッスン3案3の実務接続：空の子ストリーム初回 Load 時に親側の初期 <code>TradeState</code>（<code>A0</code>）をどう引くか</div>
+        <p>
+          <a href="0003-stream-boundary-design.html">レッスン3</a>の推奨基本形（境界分離＋<code>TradeState</code> 参照連結）では、Allocation 直後の子取引ストリーム <code>trade:Child-A</code> はまだ空（<code>version = 0</code>）です。そのため、<code>Child-A</code> への初回コマンド（例：金利改定）を処理する Load 段階では、子ストリームが空であることを確認したうえで<strong>初期 <code>TradeState</code>（<code>A0</code>）を親ブロック <code>trade:Block-1</code> の配分確定イベントから取得</strong>する必要があります。
+        </p>
+        <p>
+          Write 側の設計としては、非同期の Read Model（反映ラグがある）へ依存して不変条件を判定してはいけません。Write 側トランザクション内で同期維持する軽量な参照索引（例：<code>trade_state_lookup(trade_state_id, origin_stream_id, origin_event_id)</code>）を1つ置き、子ストリームが空の初回だけそこから親の確定イベントを引いて <code>A0</code> を復元し、子ストリームへ <code>expected_version = 0</code>（すなわち <code>v1</code>）として追記します。万一、子取引への初回更新が同時に2件届いても <code>UNIQUE(trade:Child-A, 1)</code> が片方を拒否します。
+        </p>
+      </div>
+    </section>
+
+    <!-- Section 4 -->
+    <section>
+      <h2><span class="section-num">04</span>JSONB vs 正規化 — Write 側のハイブリッド設計判断軸</h2>
+      <p>
+        FINOS CDM 6.34.0 の <code>WorkflowStep</code> は、商品条件・当事者・スケジュール・価格・承認履歴までを深くネストした複雑なオブジェクトです。これを PostgreSQL の Event Store にどう保存するかには3つの選択肢があり、実務では<strong>「昇格カラム＋不変 JSONB ペイロード」のハイブリッド方式</strong>が基準になります<span class="citation"><a href="#ref-3">[3]</a></span><span class="citation"><a href="#ref-4">[4]</a></span>。
+      </p>
+
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 19%;">格納方式</th>
+              <th style="width: 27%;">① 全属性正規化<br>（CDM 全属性をテーブル分解）</th>
+              <th style="width: 27%;">② JSONB 単独<br>（制御項目もすべて JSONB 内）</th>
+              <th style="width: 27%;">③ 昇格カラム＋不変 JSONB<br>（推奨基本形）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">書き込み・読み込みコスト</th>
+              <td>1イベントの追記に数十テーブルへの <code>INSERT</code>、復元に大量の <code>JOIN</code> が必要。</td>
+              <td>1行追記で軽いが、<code>stream_id</code> 検索や制約のために式インデックス設定が煩雑。</td>
+              <td><code>events</code> へ1行 <code>INSERT</code>、ストリーム単位の B-tree 索引で高速に Load できる。</td>
+            </tr>
+            <tr>
+              <th scope="row">排他制御・制約の明確さ</th>
+              <td>正規化テーブル間の整合性維持が複雑化し、追記専用ログの単純さが失われる。</td>
+              <td><code>UNIQUE(stream_id, stream_version)</code> を標準制約で表現しにくい<span class="citation"><a href="#ref-1">[1]</a></span>。</td>
+              <td>構造化カラムへ標準の <code>UNIQUE</code>・<code>NOT NULL</code> 制約を素直に定義できる。</td>
+            </tr>
+            <tr>
+              <th scope="row">CDM バージョン進化への耐性</th>
+              <td>CDM 改定のたびに大規模な DDL 変更と過去世代の共存設計が破綻しやすい。</td>
+              <td>過去世代と新世代の JSON 構造を同一テーブルへ無理なく同居できる。</td>
+              <td><code>cdm_version</code> カラムで世代を識別しつつ、不変 JSONB として世代共存できる（レッスン5）。</td>
+            </tr>
+            <tr>
+              <th scope="row">原本性・監査性</th>
+              <td>分解・再構成時に CDM の元構造と微妙にズレるリスクがある。</td>
+              <td><code>WorkflowStep</code> をそのまま不変保存でき原本性が高い。</td>
+              <td>ペイロードを不変ドキュメントのまま保持し、制御メタ情報だけ外出しできる。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>「何を昇格カラムにし、何を Read Model へ逃がすか」の境界線</h3>
+      <p>
+        ハイブリッド方式で失敗しやすいのは、便利さから<strong>業務検索用の項目（カウンターパーティ ID・通貨・満期日・元本額など）を Write 側の <code>events</code> テーブルへ次々と昇格させたり、巨大な <code>payload</code> JSONB へ GIN インデックスを張り巡らせたりすること</strong>です。
+      </p>
+      <ul>
+        <li><strong>Event Store の昇格カラムにしてよいもの</strong>：Write 側の排他制御・ストリーム読込・重複排除・ルーティング・バージョン識別に直接必要な最小限の制御属性（<code>global_position</code>, <code>stream_id</code>, <code>stream_version</code>, <code>event_id</code>, <code>previous_step_id</code>, <code>event_type</code>, <code>cdm_version</code>, <code>created_at</code>）。</li>
+        <li><strong>Read Model 側へ逃がすべきもの</strong>：画面検索・集計・レポート・横断監査のための業務属性と正規化テーブル・複合インデックス・GIN インデックス。Write 側の <code>events</code> テーブルへ検索用インデックスを増やすほど、書き込み増幅（Write Amplification）とインデックス肥大が起き、CQRS で読み書きを分離した利点が失われます。</li>
+      </ul>
+
+      <div class="callout">
+        <div class="callout-title">PostgreSQL の <code>jsonb</code> と <code>json</code> の使い分けメモ</div>
+        <p>
+          PostgreSQL 公式仕様では、<code>json</code> 型は入力テキストの厳密なコピー（空白・キー順序・重複キーを含む）を保存し、<code>jsonb</code> 型は分解されたバイナリ形式で保存します（空白や重複キーは除去されキー順序は保持されません）<span class="citation"><a href="#ref-3">[3]</a></span>。通常の Event Store では処理効率に優れる <strong><code>jsonb</code></strong> が標準ですが<span class="citation"><a href="#ref-3">[3]</a></span><span class="citation"><a href="#ref-4">[4]</a></span>、外部受領メッセージのバイト単位の電子署名検証や原本文字列の一致証明が規制上求められる場合のみ、<code>json</code>（または生文字列＋ハッシュ値）を別カラムや別保管領域へ保持する判断を取ります。
+        </p>
+      </div>
+    </section>
+
+    <!-- Section 5: Interactive Exercises -->
+    <section class="exercise-section" id="exercises">
+      <h2><span class="section-num">05</span>インタラクティブ演習（全9問・即時フィードバック）</h2>
+      <p>
+        レッスン2・3の記憶を呼び起こす振り返り2問と、RDB Event Store の責務切り分け・設計判断・破綻診断7問です。全選択肢の解説まで確認しましょう。
+      </p>
+
+      <div class="quiz-scorebar">
+        <div class="score-stats">
+          <span data-quiz-score>回答済み 0 / 9 ・ 正解 0</span>
+          <span class="score-badge" data-quiz-status>未着手</span>
+        </div>
+        <button type="button" class="quiz-reset-btn" data-quiz-reset>演習をリセットして解き直す</button>
+      </div>
+
+      <!-- Retrieval Practice from Lessons 2 & 3 -->
+      <h3>振り返りクイズ（レッスン2・3からの想起・2問）</h3>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="2">
+        <div class="quiz-meta">振り返り1 ・ レッスン2の復習（FINOS CDM <code>WorkflowStep</code> の構造）</div>
+        <div class="quiz-prompt">FINOS CDM 6.34.0 の1つの <code>WorkflowStep</code> における <code>proposedEvent</code> と <code>businessEvent</code> の関係として正しい記述はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="両者は同時に設定するのではなく排他関係です。提案ステップでは proposedEvent を持ち、確定ステップでは businessEvent を持ちます。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">確定前と確定後の比較用に両方へ同時に値を必ず格納する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="WorkflowStep は不変であり、既存レコードの proposedEvent を後から上書きして businessEvent へ書き換える設計ではありません。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">承認後に同一レコード内の提案項目を確定値へ上書きする</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="CDM のバリデーション規則により、同一の WorkflowStep 内で proposedEvent（確定前の提案）と businessEvent（確定済みイベント）は排他となります。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">同一ステップ内では排他となり確定前と確定済みを分ける</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="proposedEvent は EventInstruction（確定前の提案指示）、businessEvent は確定したライフサイクルイベントであり、逆ではありません。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">確定済みイベントを提案側へ格納し交渉中を確定側へ置く</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="0">
+        <div class="quiz-meta">振り返り2 ・ レッスン3の復習（FINOS CDM の直交する2本の鎖）</div>
+        <div class="quiz-prompt">FINOS CDM 6.34.0 において、Allocation（分岐）や Compression（合流）を含む取引状態のツリー／DAG を形成する鎖はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="BusinessEvent.instruction[].before（既存 TradeState への [metadata reference]）と after（新たな TradeState 群）が、単線・ツリー・DAG を形成する取引状態遷移の鎖（鎖②）です。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">BusinessEvent 内の before 参照と after 状態群による遷移</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="previousWorkflowStep は 0..1 の単線連鎖であり、提案・承認・訂正・却下・確定という業務ワークフローの進行履歴（鎖①）を担います。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">WorkflowStep の previousWorkflowStep による単線の参照連鎖</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="stream_version は Event Store 内の1ストリームにおける物理追記順であり、複数取引に跨るツリーや DAG の状態遷移を表す鎖ではありません。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">Event Store 内の stream_version によるストリーム内連番順</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="global_position は全ストリーム横断の採番順であり、取引同士の経済的な分岐・合流関係（系譜グラフ）を表す参照ではありません。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">Event Store 全体の global_position による横断的な採番順序</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <!-- Exercise A: Classification -->
+      <h3>演習 A：Write 側制約・ドメイン検証・格納先の切り分け（3問）</h3>
+      <p>次の各要件を主に担うべき設計要素を選んでください。</p>
+
+      <div class="classify-list" data-quiz="classify">
+        <div class="classify-item" data-answer="RDB 制約（UNIQUE 等）の責務" data-explanation="並行する2トランザクションが同じ stream_id・stream_version へ同時追記しようとする競合は、アプリ側の事前 SELECT では防げません。RDB の UNIQUE(stream_id, stream_version) が最終防衛線として直列化・拒否を担います。">
+          <div class="classify-stem"><span class="classify-num">問1</span>同じ <code>trade:Child-A</code> ストリームに対し、2つの並行トランザクションが同時に <code>stream_version = 3</code> を追記しようとした際の競合を防ぐ。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="RDB 制約（UNIQUE 等）の責務">RDB 制約（UNIQUE 等）の責務</button>
+            <button type="button" class="choice-btn" data-value="アプリ Decide 層の責務">アプリ Decide 層の責務</button>
+            <button type="button" class="choice-btn" data-value="Event Store の昇格カラム">Event Store の昇格カラム</button>
+            <button type="button" class="choice-btn" data-value="Read Model（Projection）側の責務">Read Model（Projection）側の責務</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+
+        <div class="classify-item" data-answer="アプリ Decide 層の責務" data-explanation="previousWorkflowStep が指す先行提案がまだ承認可能な状態か（すでに却下・確定済みでないか）といった業務ルールは、ストリームを Load したうえでアプリの Decide 層がドメイン整合性として検証します。">
+          <div class="classify-stem"><span class="classify-num">問2</span>新しい確定ステップの <code>previousWorkflowStep</code> が指す先行提案が、すでに却下済み・確定済みでないことを業務ルールとして検証する。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="RDB 制約（UNIQUE 等）の責務">RDB 制約（UNIQUE 等）の責務</button>
+            <button type="button" class="choice-btn" data-value="アプリ Decide 層の責務">アプリ Decide 層の責務</button>
+            <button type="button" class="choice-btn" data-value="Event Store の昇格カラム">Event Store の昇格カラム</button>
+            <button type="button" class="choice-btn" data-value="Read Model（Projection）側の責務">Read Model（Projection）側の責務</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+
+        <div class="classify-item" data-answer="Read Model（Projection）側の責務" data-explanation="カウンターパーティ別・通貨別・満期日範囲といった多軸の業務検索要件は Read Model 側の責務です。Write 側の events テーブルへ検索用カラムや GIN インデックスを大量に追加すると、書き込み増幅と結合悪化を招きます。">
+          <div class="classify-stem"><span class="classify-num">問3</span>カウンターパーティ別・通貨別・満期日範囲で有効な取引を高速に一覧検索・集計するための正規化テーブルと複合インデックスを維持する。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="RDB 制約（UNIQUE 等）の責務">RDB 制約（UNIQUE 等）の責務</button>
+            <button type="button" class="choice-btn" data-value="アプリ Decide 層の責務">アプリ Decide 層の責務</button>
+            <button type="button" class="choice-btn" data-value="Event Store の昇格カラム">Event Store の昇格カラム</button>
+            <button type="button" class="choice-btn" data-value="Read Model（Projection）側の責務">Read Model（Projection）側の責務</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <!-- Exercise B: Architecture Decision Quiz -->
+      <h3>演習 B：アーキテクチャ意思決定クイズ（3問）</h3>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="1">
+        <div class="quiz-meta">問1 ・ 楽観ロック競合を検知したときの正しい対処</div>
+        <div class="quiz-prompt">取引ストリーム <code>trade:Child-A</code> へ <code>expected_version = 2</code> で <code>v3</code> を追記しようとしたところ、別トランザクションと競合して <code>UNIQUE(stream_id, stream_version)</code> 違反が発生した。アプリケーション側の対処として最も妥当なものはどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="最新の v3 を読まずに番号だけ v4 へ繰り上げて追記すると、先着トランザクションによる状態変化（例：すでに全額解約された事実）を無視して不変条件を破ってしまいます。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">最新イベントを読まず番号だけ 4 へ繰り上げてそのまま再挿入する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="衝突時は必ず最新のストリームを再 Load して Decide（不変条件）を再検証してから再追記するか、人間の判断が必要な操作なら 409 Conflict 等の競合エラーを呼び出し元へ返します。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">最新のストリームを再読込して不変条件を再検証するか競合を返す</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="不変の追記専用ログである Event Store の既存 v3 を UPDATE で上書きすると、正本の履歴が破壊され Event Sourcing の前提が崩れます。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">先に書き込まれたバージョン 3 の行を新しい内容で上書き更新する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="競合時に別ストリームへ退避させると、同一取引の整合性境界が分断され、以後の Load と不変条件検証が破綻します。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">競合を避けるため別の一時ストリームへ退避して後から手動結合する</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="3">
+        <div class="quiz-meta">問2 ・ <code>stream_version</code> と <code>previousWorkflowStep</code> の関係設計</div>
+        <div class="quiz-prompt">1本の取引ストリーム内に「金利改定（提案 &rarr; 確定）」と「一部解約（提案 &rarr; 確定）」のような複数の独立した業務ワークフローが時系列で追記される設計において、<code>stream_version</code> と <code>previousWorkflowStep</code> の扱いで最も妥当なものはどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="新規ワークフローの開始ステップでは previousWorkflowStep は空になり得るため、常に直前の stream_version と一致させる強制は CDM の意味を壊します。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">直前の stream_version を先行参照へ強制設定し常に一致させる</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="previousWorkflowStep はワークフロー単位の鎖であり空になるステップもあるため、ストリーム全体の並行書き込みを直列化する楽観ロックの代替にはなりません。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">先行参照のみで排他制御できるため stream_version 列を廃止する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="stream_version は物理連番であり、提案・承認・訂正という業務ワークフローの論理的繋がり（鎖①）を代替できないため、CDM 側の参照を省くべきではありません。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">stream_version が連番のため先行ステップ参照の記録を省略する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="物理的な書き込み直列化は stream_version の一意制約に任せ、業務ワークフロー単位の論理連鎖は previousWorkflowStep と Decide 層で管理する責務分担が正確です。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">物理的な直列化は stream_version で守り業務連鎖は別軸で検証する</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="0">
+        <div class="quiz-meta">問3 ・ Write 側 Event Store における JSONB と正規化の判断</div>
+        <div class="quiz-prompt">FINOS CDM 6.34.0 の Fat <code>WorkflowStep</code> を PostgreSQL の Write 側 Event Store テーブルへ永続化するとき、拡張性・排他制御・書き込み性能のバランスが最も良い方針はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="制約・Load・ルーティングに必要な最小限の制御属性だけを昇格カラムとし、WorkflowStep 本体は不変 JSONB に格納、業務検索用索引は Read Model へ分離するのが標準形です。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">制御用の最小項目だけ昇格し本体は不変 JSONB へ格納して分離する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="CDM の深いネスト構造を全属性正規化すると、追記時の大量 INSERT、復元時の大量 JOIN、CDM 改定時の大規模 DDL 変更が負担になりすぎます。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">CDM の全階層を多数の正規化テーブルへ分解して外部キーで結合する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="Write 側の events テーブルへ検索用の昇格カラムや GIN インデックスを増やしすぎると、書き込み増幅とインデックス肥大を招き CQRS の分離意義が薄れます。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">JSONB 全体へ GIN 索引を張り検索項目も Write 側へ昇格する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="stream_id や stream_version まで JSONB の中へ閉じ込めると、標準の一意制約や高速なストリーム Load の設計が不要に煩雑になります。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">stream_id や連番を含め全項目を単一の JSONB 列だけへ収める</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <!-- Exercise C: Failure Scenario Diagnosis -->
+      <h3>演習 C：障害・破綻シナリオ診断（1問）</h3>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="2">
+        <div class="quiz-meta">問1 ・ 一意制約を外したアプリ事前チェックのみの破綻</div>
+        <div class="quiz-prompt">開発チームが「アプリ側で毎回 <code>SELECT MAX(stream_version)</code> を取得して <code>+1</code> を計算しているから大丈夫」と判断し、<code>events</code> テーブルから <code>UNIQUE(stream_id, stream_version)</code> 制約を外した。同じ取引ストリームへ並行リクエストが集中したときに発生する破綻はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="一意制約を外しても PostgreSQL のシーケンス自体は重複値を返さず、global_position の採番停止が起きるわけではありません。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">global_position の採番が停止し全ストリームが書けなくなる</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="PostgreSQL の MVCC は読み取り同士をブロックしないため、一意制約を外しても SELECT MAX だけでテーブル全体のデッドロックが常発するわけではありません。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">MVCC の読み取り同士が互いにロックし全検索がタイムアウトする</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="並行する2トランザクションが同じ最新バージョンを読み取り、どちらも制約に阻まれず同じ次バージョンを追記するため、重複バージョン混入や先行更新の無視（Lost Update）で不変条件が壊れます。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">並行処理が同じ次バージョンを重複追記し先行更新の無視で整合が壊れる</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="JSONB ペイロードのバイナリ形式やキー構造は一意制約の有無によって自動的に破損することはありません。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">JSONB 列のバイナリ構造が破損し既存イベントが読込不能になる</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+    </section>
+
+    <!-- Primary Sources -->
+    <section>
+      <div class="callout callout-source">
+        <div class="callout-title">おすすめ一次資料（Primary Sources）</div>
+        <p>PostgreSQL の制約・MVCC・JSONB の公式仕様と、RDB Event Store の楽観ロック設計を確認できる原典資料です。</p>
+        <ul>
+          <li><strong>推奨</strong>：<a href="https://event-driven.io/en/lets_build_event_store_in_one_hour/" target="_blank" rel="noopener noreferrer">Let's build event store in one hour! — Oskar Dudycz (Event-Driven.io)</a>（PostgreSQL による <code>streams</code> / <code>events</code>・<code>stream_version</code>・JSONB・楽観ロックの基本構造）</li>
+          <li><strong>推奨</strong>：<a href="https://event-driven.io/en/optimistic_concurrency_for_pessimistic_times/" target="_blank" rel="noopener noreferrer">Optimistic concurrency for pessimistic times — Oskar Dudycz (Event-Driven.io)</a>（楽観ロック vs 悲観ロック、期待バージョン検証と競合時リトライ／<code>409 Conflict</code>）</li>
+          <li><strong>公式仕様</strong>：<a href="https://www.postgresql.org/docs/current/ddl-constraints.html" target="_blank" rel="noopener noreferrer">PostgreSQL Documentation — Constraints</a>（<code>UNIQUE</code> 制約と一意インデックス、部分一意インデックスの違い）</li>
+          <li><strong>公式仕様</strong>：<a href="https://www.postgresql.org/docs/current/datatype-json.html" target="_blank" rel="noopener noreferrer">PostgreSQL Documentation — JSON Types</a>（<code>json</code> と <code>jsonb</code> の格納形式・処理特性の違い）</li>
+        </ul>
+      </div>
+
+      <div class="callout callout-teacher">
+        <div class="callout-title">先生（エージェント）への質問リマインダー</div>
+        <p>
+          演習を終えたら、<strong>スコア・迷った問題・「<code>previousWorkflowStep</code> の分岐可否」や「子ストリーム初回 Load 時の <code>A0</code> 参照解決」で気になった点</strong>をチャットで教えてください。理解度を確認したうえで、次の <strong>レッスン5：Fat Event 方式の代償・純粋な Event Sourcing との比較・CDM スキーマ進化</strong> へ進みましょう。
+        </p>
+      </div>
+    </section>
+
+    <!-- Citations List -->
+    <section>
+      <h2>出典一覧</h2>
+      <ol class="references-list">
+        <li id="ref-1"><a href="https://www.postgresql.org/docs/current/ddl-constraints.html" target="_blank" rel="noopener noreferrer">PostgreSQL Official Documentation — Chapter 5. Data Definition: Constraints</a></li>
+        <li id="ref-2"><a href="https://www.postgresql.org/docs/current/mvcc-intro.html" target="_blank" rel="noopener noreferrer">PostgreSQL Official Documentation — Chapter 13. Concurrency Control: Introduction (MVCC)</a></li>
+        <li id="ref-3"><a href="https://www.postgresql.org/docs/current/datatype-json.html" target="_blank" rel="noopener noreferrer">PostgreSQL Official Documentation — Chapter 8. Data Types: JSON Types</a></li>
+        <li id="ref-4"><a href="https://event-driven.io/en/lets_build_event_store_in_one_hour/" target="_blank" rel="noopener noreferrer">Oskar Dudycz (Event-Driven.io) — Let's build event store in one hour!</a></li>
+        <li id="ref-5"><a href="https://event-driven.io/en/optimistic_concurrency_for_pessimistic_times/" target="_blank" rel="noopener noreferrer">Oskar Dudycz (Event-Driven.io) — Optimistic concurrency for pessimistic times</a></li>
+        <li id="ref-6"><a href="https://event-driven.io/en/postgres_sequences_issues/" target="_blank" rel="noopener noreferrer">Oskar Dudycz (Event-Driven.io) — How Postgres sequences issues can impact your messaging guarantees</a></li>
+        <li id="ref-7"><a href="https://cdm.finos.org/docs/process-model" target="_blank" rel="noopener noreferrer">FINOS Common Domain Model — Process Model</a></li>
+      </ol>
+    </section>
+
+    <footer class="lesson-footer">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>前後のレッスン</h4>
+          <ul>
+            <li>← <a href="0003-stream-boundary-design.html">レッスン3：Event Stream の正体とストリーム境界の設計</a></li>
+            <li>→ レッスン5：Fat Event 方式の代償・純粋な Event Sourcing との比較・CDM スキーマ進化</li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>関連リファレンス</h4>
+          <ul>
+            <li><a href="../reference/glossary.html">用語集（Glossary）</a></li>
+            <li><a href="../reference/decision-matrix.html">設計判断マトリクス</a></li>
+            <li><a href="../reference/failure-modes.html">落とし穴・障害モード一覧</a></li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

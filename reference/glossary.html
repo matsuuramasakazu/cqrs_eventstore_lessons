@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>用語集（Glossary）— FINOS CDM &times; Event Sourcing &times; CQRS</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+  <div class="page-shell">
+    <nav class="site-nav" aria-label="コースナビゲーション">
+      <a class="nav-brand" href="../lessons/index.html">CDM &times; Event Sourcing / CQRS 設計講座</a>
+      <div class="nav-links">
+        <a href="../lessons/index.html">カリキュラム</a>
+        <a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>
+        <a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>
+        <a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>
+        <a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a>
+        <a href="glossary.html" aria-current="page">用語集</a>
+        <a href="decision-matrix.html">設計判断マトリクス</a>
+        <a href="failure-modes.html">障害モード一覧</a>
+      </div>
+    </nav>
+
+    <header class="lesson-header">
+      <div class="meta-badges">
+        <span class="badge badge-accent">Reference</span>
+        <span class="badge">基準: FINOS CDM 6.34.0 / PostgreSQL</span>
+        <span class="badge">最終更新: レッスン4</span>
+      </div>
+      <h1>用語集（Glossary）</h1>
+      <p class="lesson-subtitle">本コース全体で統一する用語の定義集です。レッスンが進むごとに順次追記・精緻化されます（印刷対応）。</p>
+    </header>
+
+    <section>
+      <h2>Event Sourcing / CQRS 基盤用語 <span class="ref-group-label">レッスン1〜4</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 28%;">用語</th>
+              <th style="width: 56%;">統一定義</th>
+              <th style="width: 16%;">初出 / 参照</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">Event Sourcing</span>
+                <span class="glossary-en">Event Sourcing</span>
+              </th>
+              <td>状態へのあらゆる変更を不変のイベントオブジェクトとして発生順に永続化し、そのイベント列を唯一の正本（System of Record）として扱う設計パターン。現在状態はイベント列から再構築・派生できる。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">正本</span>
+                <span class="glossary-en">System of Record</span>
+              </th>
+              <td>データ間で矛盾が生じた際に「どれが真実か」を最終的に決定する唯一の記録源。CRUD 系では現在状態（または世代状態）テーブルが正本、Event Sourcing では Event Store が正本となる。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">状態再現 / リプレイ</span>
+                <span class="glossary-en">Replay / Fold</span>
+              </th>
+              <td>Event Store に保存された不変イベント列を初期状態から発生順に適用（畳み込み）し、現在状態や任意時点の過去状態・派生ビューを導出すること。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>, レッスン8</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">CRUD＋状態のバージョニング</span>
+                <span class="glossary-en">State Versioning / Temporal Table</span>
+              </th>
+              <td>同一トランザクションで世代番号や有効期間付きの状態スナップショット行を追記保持する方式。正本と履歴の乖離を防げる一方、変更理由（Why）や複数エンティティに跨る業務事実は落ちやすい。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">Event Store</span>
+                <span class="glossary-en">Event Store</span>
+              </th>
+              <td>不変イベントを追記専用（Append-only）で保持するストレージ。本コースでは PostgreSQL（JSONB＋標準SQL概念）を用いた論理構造を基準モデルとする。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>, <a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">CQRS</span>
+                <span class="glossary-en">Command Query Responsibility Segregation</span>
+              </th>
+              <td>情報の更新（Command）と参照（Query）で異なるモデルと責務を用いる原則。システム全体ではなく、価値が見合う特定の Bounded Context に限定適用するのが基本。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>, <a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>, レッスン6</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">Read Model / Projection</span>
+                <span class="glossary-en">Read Model / Projection</span>
+              </th>
+              <td>Event Store のイベント列を消費・変換して作られる読み取り専用の派生ビュー（Read Model）、およびそれを生成・更新する処理（Projection）。正本から削除・再構築できることが前提。</td>
+              <td><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>, レッスン6〜8</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">結果整合性</span>
+                <span class="glossary-en">Eventual Consistency</span>
+              </th>
+              <td>Event Store への書き込み直後は Read Model に未反映の瞬間（ラグ）が存在し得るが、追加の更新が止まれば最終的に正本と一致する整合性モデル。</td>
+              <td><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>, レッスン9</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">ストリーム / Stream ID</span>
+                <span class="glossary-en">Event Stream / stream_id</span>
+              </th>
+              <td>Event Store 内で、1回のコマンド処理（Load &rarr; Decide &rarr; Append）の読み込み・不変条件検証・楽観ロック追記の対象となる不変イベント列と、その識別子。範囲は「同時に守る不変条件（空間的境界）」と「初期イベントから完了・締めまでの業務サイクル（時間的境界）」の2軸で設計する。</td>
+              <td><a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>, <a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">Closing the Books</span>
+                <span class="glossary-en">Closing the Books Pattern</span>
+              </th>
+              <td>口座やレジのように長期間イベントが蓄積する対象を1本の永久ストリームにせず、月次・シフトなど自然な業務サイクルで締めイベントを書き、繰越残高から新ストリームを開始してストリーム長を短く保つパターン。</td>
+              <td><a href="../lessons/0003-stream-boundary-design.html">レッスン3</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">整合性境界</span>
+                <span class="glossary-en">Consistency Boundary</span>
+              </th>
+              <td>1つのトランザクション内でビジネスルール（不変条件）を矛盾なく検証・確定する範囲。Domain-Driven Design の集約（Aggregate）および Event Sourcing のストリーム境界に対応する。</td>
+              <td><a href="../lessons/0003-stream-boundary-design.html">レッスン3</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">クロスストリーム参照</span>
+                <span class="glossary-en">Cross-Stream Reference</span>
+              </th>
+              <td>独立した別ストリームのオブジェクトを参照で繋ぐ設計手法。FINOS CDM では、Allocation や Novation 後の子取引が独立ストリーム上の <code>BusinessEvent.instruction[].before</code> で親ストリーム内の既存 <code>TradeState</code> を <code>[metadata reference]</code> 参照する形が該当する。</td>
+              <td><a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>, <a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a>, レッスン6</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">stream_version</span>
+                <span class="glossary-en">Stream Version / Stream Position</span>
+              </th>
+              <td>同一 <code>stream_id</code> 内だけで <code>1, 2, 3&hellip;</code> と欠番なく増加するストリーム内連番。Write 側の状態復元順および <code>UNIQUE(stream_id, stream_version)</code> による楽観ロックの基準となる。</td>
+              <td><a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>, <a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">global_position</span>
+                <span class="glossary-en">Global Position / Sequence</span>
+              </th>
+              <td>Event Store 全体を通して全ストリーム横断で単調増加する採番連番（PostgreSQL のシーケンス／Identity）。Read 側の非同期 Projection がポーリング起点および Checkpoint を記録する基準となる。ロールバックによる欠番やコミット順との一時的逆転が起こり得る。</td>
+              <td><a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a>, レッスン7</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">楽観ロック</span>
+                <span class="glossary-en">Optimistic Concurrency Control</span>
+              </th>
+              <td>読み込み時にロックを保持せず、書き込み時に期待バージョン（<code>expected_version</code>）と一致するかを検証して競合を検知する排他制御方式。PostgreSQL の Event Store では <code>UNIQUE(stream_id, stream_version)</code> が最終防衛線になる。</td>
+              <td><a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">昇格カラム</span>
+                <span class="glossary-en">Promoted Columns / Event Envelope</span>
+              </th>
+              <td>不変 JSONB ペイロードの外側へ構造化カラムとして外出しする最小限の制御属性群（<code>stream_id</code>・<code>stream_version</code>・<code>event_id</code>・<code>event_type</code>・<code>cdm_version</code> 等）。業務検索用の属性は昇格せず Read Model 側へ分離する。</td>
+              <td><a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Event-Driven パターンとイベント粒度用語 <span class="ref-group-label">レッスン1〜2</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 28%;">用語</th>
+              <th style="width: 56%;">統一定義</th>
+              <th style="width: 16%;">初出 / 参照</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">Event Notification</span>
+                <span class="glossary-en">Event Notification</span>
+              </th>
+              <td>「何が起きたか」を最小限の情報（主に識別子）だけで通知するパターン。受信側は必要に応じて発行元へ詳細データを取得しに戻る（コールバックが発生しやすい）。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>, レッスン13</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">Event-Carried State Transfer</span>
+                <span class="glossary-en">Event-Carried State Transfer</span>
+              </th>
+              <td>変更後の状態データ一式をイベントに載せて配信するパターン。受信側が自前の複製を保持するためコールバックを省ける一方、データ重複や順序逆転への対処が必要になる。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>, レッスン13</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">Thin Event</span>
+                <span class="glossary-en">Thin Event（最小差分イベント）</span>
+              </th>
+              <td>純粋な Event Sourcing で標準的な粒度。何が起きたかを表す最小限の業務事実・差分パラメータのみを保持し、先頭からの適用（畳み込み）で現在状態を復元する。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>, レッスン5</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">Fat Event 方式</span>
+                <span class="glossary-en">Fat Event</span>
+              </th>
+              <td>本コースのモデリング前提。最小限の差分イベントではなく、FINOS CDM の <code>WorkflowStep</code> を不変の Fat Event として Event Store に追記する方式。復元は軽いが肥大化・差分抽出・スキーマ進化の影響が大きい。</td>
+              <td><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>, レッスン5</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>FINOS CDM 6.34.0 永続化関連用語 <span class="ref-group-label">レッスン2〜</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 28%;">用語</th>
+              <th style="width: 56%;">統一定義</th>
+              <th style="width: 16%;">初出 / 参照</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">WorkflowStep</span>
+                <span class="glossary-en">cdm.event.workflow.WorkflowStep</span>
+              </th>
+              <td>FINOS CDM における業務イベントのワークフロー進行単位。<code>[metadata key] [rootType]</code> を持ち、提案・承認・却下・確定済みイベントおよび先行ステップへの系譜を内包する。</td>
+              <td><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">BusinessEvent</span>
+                <span class="glossary-en">cdm.event.common.BusinessEvent</span>
+              </th>
+              <td>承認・合意・実行を経て正式に成立した取引ライフサイクル上の状態遷移イベント。<code>WorkflowStep.businessEvent</code> に格納される（<code>proposedEvent</code> とは排他）。</td>
+              <td><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">proposedEvent</span>
+                <span class="glossary-en">WorkflowStep.proposedEvent</span>
+              </th>
+              <td>確定前の提案・交渉中イベント指示（<code>EventInstruction</code>）を格納する属性。CDM のバリデーション規則により、同一ステップ内で <code>businessEvent</code> とは排他となる。</td>
+              <td><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">previousWorkflowStep</span>
+                <span class="glossary-en">WorkflowStep.previousWorkflowStep</span>
+              </th>
+              <td>1つの業務ワークフロープロセス（提案・承認・訂正・却下・確定）において、直前の <code>WorkflowStep</code> を <code>[metadata reference]</code>（<code>0..1</code>）で指し示す<strong>業務ワークフローの鎖（Workflow Lineage）</strong>。取引状態の分岐・合流（ツリー／DAG）を担う <code>before</code> → <code>after</code> の鎖とは直交する。</td>
+              <td><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>, <a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>, <a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">取引状態遷移の鎖（before / after）</span>
+                <span class="glossary-en">Trade State Lineage (BusinessEvent)</span>
+              </th>
+              <td><code>BusinessEvent.instruction[].before</code>（既存 <code>TradeState</code> への <code>[metadata reference]</code>）と <code>BusinessEvent.after</code>（新たな <code>TradeState</code> 群）で形成される経済・契約状態の系譜。単線だけでなく Allocation（ツリー）や Compression（多対多 DAG）を表現する。</td>
+              <td><a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>, レッスン6</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="glossary-term">SplitInstruction</span>
+                <span class="glossary-en">cdm.event.common.SplitInstruction</span>
+              </th>
+              <td>1件の取引状態（<code>before</code>）を複数の取引状態（<code>after</code>）へ複製・分岐させる FINOS CDM のプリミティブ指示。Allocation・Novation・Clearing などで先頭に適用され、<code>breakdown</code> 内の各指示を分岐先へ適用する。</td>
+              <td><a href="../lessons/0003-stream-boundary-design.html">レッスン3</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>今後の追記予定</h2>
+      <p class="status-planned">Phase 1（レッスン5）: スナップショット / Upcasting / スキーマ共存 — Phase 2（レッスン6〜9）: Checkpoint / 可視性ギャップ / 冪等性 / Read-your-own-writes — Phase 3（レッスン10〜14）: Topic / Partition / Offset / Consumer Group / Transactional Outbox / CDC / Claim-Check / Dead Letter Topic</p>
+    </section>
+
+    <footer class="lesson-footer">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>関連リファレンス</h4>
+          <ul>
+            <li><a href="decision-matrix.html">設計判断マトリクス</a></li>
+            <li><a href="failure-modes.html">障害モード一覧</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>レッスン</h4>
+          <ul>
+            <li><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1: 純粋な Event Sourcing の本質と位置づけ</a></li>
+            <li><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2: CDM <code>WorkflowStep</code> &times; Fat Event 方式と非同期 CQRS</a></li>
+            <li><a href="../lessons/0003-stream-boundary-design.html">レッスン3: Event Stream の正体とストリーム境界の設計</a></li>
+            <li><a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4: RDB Event Store の論理構造と排他制御</a></li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

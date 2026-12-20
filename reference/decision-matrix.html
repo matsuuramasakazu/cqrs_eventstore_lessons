@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>設計判断マトリクス（Decision Matrix）— FINOS CDM &times; Event Sourcing &times; CQRS</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+  <div class="page-shell">
+    <nav class="site-nav" aria-label="コースナビゲーション">
+      <a class="nav-brand" href="../lessons/index.html">CDM &times; Event Sourcing / CQRS 設計講座</a>
+      <div class="nav-links">
+        <a href="../lessons/index.html">カリキュラム</a>
+        <a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>
+        <a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>
+        <a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>
+        <a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a>
+        <a href="glossary.html">用語集</a>
+        <a href="decision-matrix.html" aria-current="page">設計判断マトリクス</a>
+        <a href="failure-modes.html">障害モード一覧</a>
+      </div>
+    </nav>
+
+    <header class="lesson-header">
+      <div class="meta-badges">
+        <span class="badge badge-accent">Reference</span>
+        <span class="badge">基準: FINOS CDM 6.34.0 / PostgreSQL</span>
+        <span class="badge">最終更新: レッスン4</span>
+      </div>
+      <h1>設計判断マトリクス</h1>
+      <p class="lesson-subtitle">アーキテクチャ選定・レビューで根拠を説明するための比較軸です。各レッスンで扱った判断基準が段階的に蓄積されます（印刷対応）。</p>
+    </header>
+
+    <section>
+      <h2>1. 永続化モデル：3方式比較 <span class="ref-group-label">レッスン1</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 18%;">判断軸</th>
+              <th style="width: 26%;">① CRUD ＋ 変更ログ</th>
+              <th style="width: 28%;">② CRUD ＋ 状態のバージョニング</th>
+              <th style="width: 28%;">③ Event Sourcing</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">正本（System of Record）</th>
+              <td>現在状態テーブル（UPDATE で上書き）。変更ログは副次的記録。</td>
+              <td>世代付き状態テーブル（同一トランザクションで新世代行を追記）。</td>
+              <td>不変イベント列（Event Store）。現在状態や各ビューは派生データ。</td>
+            </tr>
+            <tr>
+              <th scope="row">保存する内容</th>
+              <td>最新状態 ＋ 副次的な項目変更履歴。</td>
+              <td><strong>結果の状態（What）</strong>の各時点スナップショット。</td>
+              <td><strong>業務上の事実・意図（Why / 何が起きたか）</strong>。</td>
+            </tr>
+            <tr>
+              <th scope="row">整合・再現性</th>
+              <td>別枠書き込みだと状態と乖離し、再現不能になり得る。</td>
+              <td>同一トランザクション追記で乖離は防げる。過去状態スナップショットは正確。</td>
+              <td>イベント列のみが正本で乖離せず、任意時点の再現・再計算が可能。</td>
+            </tr>
+            <tr>
+              <th scope="row">向いている領域</th>
+              <td>既存 CRUD に軽微な参照用監査を残すケース（厳密再現は不向き）。</td>
+              <td>単一エンティティの過去時点状態を壊さず残したい単純な要件。</td>
+              <td>業務経緯（提案〜却下〜確定）、複数エンティティに跨る事実、多様な派生ビュー追加。</td>
+            </tr>
+            <tr>
+              <th scope="row">主な代償</th>
+              <td>正本と履歴の乖離リスク。</td>
+              <td>変更の意図や却下経緯が落ちやすく、読み書きが単一構造に集中しやすい。</td>
+              <td>結果整合性、スキーマ進化、状態復元、運用・概念コストが増える。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>2. 適用範囲: システム全体 vs Bounded Context 限定適用 <span class="ref-group-label">レッスン1</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 22%;">判断軸</th>
+              <th style="width: 39%;">システム全体への一律適用</th>
+              <th style="width: 39%;">Bounded Context 限定適用（推奨）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">採用根拠が成り立つか</th>
+              <td>単純マスタや低複雑度サブドメインではコストが便益を上回りやすい。</td>
+              <td>複雑度・監査要件・読み取り多様性の高い境界だけに投資を集中できる。</td>
+            </tr>
+            <tr>
+              <th scope="row">チームの認知負荷</th>
+              <td>全開発・全画面が結果整合性とリプレイ概念を背負い開発速度が低下する。</td>
+              <td>CRUD や状態バージョニングで十分な領域を単純に保ち、中核に集中できる。</td>
+            </tr>
+            <tr>
+              <th scope="row">判断の目安</th>
+              <td>原則避ける（Martin Fowler が警告する過剰適用の典型）。</td>
+              <td>CDM ワークフロー・約定ライフサイクルなど根拠が明確な境界から採用。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>3. イベント粒度: Thin Event vs CDM <code>WorkflowStep</code> Fat Event 方式 <span class="ref-group-label">レッスン2</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 22%;">判断軸</th>
+              <th style="width: 39%;">純粋な Event Sourcing（Thin Event）</th>
+              <th style="width: 39%;">CDM <code>WorkflowStep</code> Fat Event 方式</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">イベントの中身</th>
+              <td>最小限の業務事実・差分パラメータのみ。</td>
+              <td><code>WorkflowStep</code> 一式（<code>BusinessEvent</code>・提案・承認・結果状態等）。</td>
+            </tr>
+            <tr>
+              <th scope="row">状態復元・スナップショット</th>
+              <td>履歴が伸びると先頭からの適用が重く、スナップショットが要りやすい。</td>
+              <td>最新ステップ内に状態情報が多く含まれ、復元コストを抑えやすい。</td>
+            </tr>
+            <tr>
+              <th scope="row">CDM との親和性</th>
+              <td>最小差分への再設計・変換コストが発生する（レッスン5で深掘り）。</td>
+              <td><code>previousWorkflowStep</code> で積み上げる CDM 本来の構造と一致する。</td>
+            </tr>
+            <tr>
+              <th scope="row">主な代償</th>
+              <td>イベント単体で現在状態を追いにくく、復元ロジック依存が強い。</td>
+              <td>容量肥大化、差分抽出の手間、将来の CDM スキーマ進化の影響が大きい。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>4. Read Model 更新方式: 同期トランザクション vs 非同期 Projection <span class="ref-group-label">レッスン2</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 22%;">判断軸</th>
+              <th style="width: 39%;">同期トランザクション更新</th>
+              <th style="width: 39%;">非同期 Projection（推奨基本形）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">整合性</th>
+              <td>書き込み完了直後から強い即時整合性を得やすい。</td>
+              <td>反映ラグを伴う結果整合性（Read-your-own-writes 対策が別途必要）。</td>
+            </tr>
+            <tr>
+              <th scope="row">書き込み結合・拡張性</th>
+              <td>ビューが増えるほど Write 側トランザクションが肥大化しロック競合が増える。</td>
+              <td>Write 側は追記に専念。Read Model を独立追加・再構築でき、Kafka 連携へ接続しやすい。</td>
+            </tr>
+            <tr>
+              <th scope="row">適用判断</th>
+              <td>ビュー数が極小で、強い即時整合性が要件となる限定ケースのみ検討。</td>
+              <td>最新状態・Lineage 監査・横断検索など用途別3類型を持つ場合は非同期を基準とする。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>5. ストリーム境界: 取引単位 vs 親取引集約 vs 境界分離＋<code>TradeState</code> 参照連結 <span class="ref-group-label">レッスン3</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 19%;">判断軸</th>
+              <th style="width: 26%;">① 取引単位ストリーム</th>
+              <th style="width: 27%;">② 親取引集約ストリーム</th>
+              <th style="width: 28%;">③ 境界分離＋<code>TradeState</code> 参照連結（推奨基本形）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">整合性境界の範囲</th>
+              <td>個別取引 1件のみ（<code>trade:{取引ID}</code>）。</td>
+              <td>起点となる親取引と全派生子取引を永久に1本へ集約（<code>root-trade:{起点取引ID}</code>）。</td>
+              <td>同時に不変条件を検証すべき単位（個別取引または複数取引横断イベント）ごとに分離。</td>
+            </tr>
+            <tr>
+              <th scope="row">Allocation / Novation（1対多）</th>
+              <td>1つの <code>WorkflowStep</code> が複数ストリームへ跨り、複製保存や二重計上の問題が生じやすい。</td>
+              <td>配分・更改の原子追記は容易だが、その後の独立子取引の並行更新で競合しやすい。</td>
+              <td>配分・更改確定を親側で1回だけ原子記録し、独立する子・新取引は <code>before</code> の <code>TradeState</code> 参照付き個別ストリームへ切り出す。</td>
+            </tr>
+            <tr>
+              <th scope="row">Compression（多対多）</th>
+              <td>複数ストリームへの同時更新が必要になり、単一ストリーム原則から外れる。</td>
+              <td>別々の親取引に属していた既存取引群を1ストリームへ統合できず破綻する。</td>
+              <td>圧縮イベントを独立ストリーム（<code>compression:{圧縮ID}</code>）で管理し、<code>before</code> 参照と調停手順で各取引を連携する。</td>
+            </tr>
+            <tr>
+              <th scope="row">2本の Lineage の扱い</th>
+              <td colspan="3">複数ストリームを横断する <code>before</code>→<code>after</code> 取引状態遷移グラフ（ツリー／DAG）と、各業務プロセスの <code>previousWorkflowStep</code> 単線履歴は、Write 側のストリーム統合ではなく Read 側の <strong>Lineage 監査ビュー</strong>（非同期 Projection）で再構成する。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>6. 排他制御と整合性担保: <code>stream_version</code> と <code>previousWorkflowStep</code> の責務分担 <span class="ref-group-label">レッスン4</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 22%;">判断軸</th>
+              <th style="width: 39%;">RDB 制約（<code>UNIQUE</code> 等・ストレージ層）</th>
+              <th style="width: 39%;">アプリ Decide 層（ドメイン層）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">守る対象</th>
+              <td>同一 <code>stream_id</code> の並行追記直列化（<code>UNIQUE(stream_id, stream_version)</code>）および同一イベントの重複保存防止（<code>UNIQUE(event_id)</code>）。</td>
+              <td><code>previousWorkflowStep</code> の先行ステップ妥当性（既却下・既確定への二重承認禁止）、<code>before</code> 参照の <code>TradeState</code> 妥当性。</td>
+            </tr>
+            <tr>
+              <th scope="row">なぜ統合できないか</th>
+              <td>1ストリーム内に複数の独立ワークフローが並ぶため、物理連番（<code>stream_version</code>）と業務連鎖（<code>previousWorkflowStep</code>）は一致しない。</td>
+              <td>アプリ側の事前 <code>SELECT MAX(stream_version)</code> だけでは並行トランザクション間のレースコンディションを防げない。</td>
+            </tr>
+            <tr>
+              <th scope="row">楽観ロック vs 悲観ロック</th>
+              <td colspan="2">通常はテーブルロック不要で並行性が高い<strong>楽観ロック</strong>を基本とし、衝突時は最新ストリームを再 Load して Decide から再検証するか <code>409 Conflict</code> を返す。同一ストリームへの高頻度な連続書き込みが避けられない局所箇所のみ、行ロックや Advisory Lock を検討する。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>7. Write 側の格納方式: 全属性正規化 vs JSONB 単独 vs 昇格カラム＋不変 JSONB <span class="ref-group-label">レッスン4</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 19%;">判断軸</th>
+              <th style="width: 26%;">① 全属性正規化</th>
+              <th style="width: 27%;">② JSONB 単独</th>
+              <th style="width: 28%;">③ 昇格カラム＋不変 JSONB（推奨基本形）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">追記・Load コスト</th>
+              <td>大量テーブルへの <code>INSERT</code> と復元時の大量 <code>JOIN</code> が発生する。</td>
+              <td>1行追記だが制約・検索に式インデックス依存が増え煩雑になる。</td>
+              <td><code>events</code> へ1行 <code>INSERT</code>、標準 B-tree 索引で高速に Load できる。</td>
+            </tr>
+            <tr>
+              <th scope="row">CDM 進化・原本性</th>
+              <td>CDM 改定のたびに大規模 DDL 変更が要り、原本構造とズレやすい。</td>
+              <td>世代共存と原本保存に優れるが制御メタ情報が扱いにくい。</td>
+              <td><code>cdm_version</code> で世代識別しつつ不変 JSONB で原本性を維持できる。</td>
+            </tr>
+            <tr>
+              <th scope="row">検索インデックスの境界</th>
+              <td colspan="3">Write 側の昇格カラムは排他制御・Load・重複排除・ルーティングに必須な最小属性に留める。業務検索用の正規化テーブルや複合／GIN インデックスは Write 増幅を避けるため Read Model 側へ分離する。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>今後の拡充予定</h2>
+      <p class="status-planned">レッスン5: Fat vs Thin 再評価・スナップショット要否・スキーマ進化戦略 — レッスン7〜9: 同期/非同期境界と Read-your-own-writes 対処 — レッスン11: Outbox リレー vs CDC（Debezium）— レッスン13: Fat 配信（Event-Carried State Transfer）vs Claim-Check — レッスン14: 再構築の正本（RDB Event Store vs Kafka）</p>
+    </section>
+
+    <footer class="lesson-footer">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>関連リファレンス</h4>
+          <ul>
+            <li><a href="glossary.html">用語集</a></li>
+            <li><a href="failure-modes.html">障害モード一覧</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>レッスン</h4>
+          <ul>
+            <li><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1: 純粋な Event Sourcing の本質と位置づけ</a></li>
+            <li><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2: CDM <code>WorkflowStep</code> &times; Fat Event 方式と非同期 CQRS</a></li>
+            <li><a href="../lessons/0003-stream-boundary-design.html">レッスン3: Event Stream の正体とストリーム境界の設計</a></li>
+            <li><a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4: RDB Event Store の論理構造と排他制御</a></li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

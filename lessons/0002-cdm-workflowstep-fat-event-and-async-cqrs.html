@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>レッスン2: FINOS CDM WorkflowStep &times; Fat Event 方式と非同期 CQRS を選ぶ理由 — CDM &times; Event Sourcing / CQRS 設計講座</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+  <script src="../assets/quiz.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <nav class="site-nav" aria-label="コースナビゲーション">
+      <a class="nav-brand" href="index.html">CDM &times; Event Sourcing / CQRS 設計講座</a>
+      <div class="nav-links">
+        <a href="index.html">カリキュラム</a>
+        <a href="0001-pure-event-sourcing-fundamentals.html">レッスン1</a>
+        <a href="0002-cdm-workflowstep-fat-event-and-async-cqrs.html" aria-current="page">レッスン2</a>
+        <a href="0003-stream-boundary-design.html">レッスン3</a>
+        <a href="0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a>
+        <a href="../reference/glossary.html">用語集</a>
+        <a href="../reference/decision-matrix.html">設計判断マトリクス</a>
+        <a href="../reference/failure-modes.html">障害モード一覧</a>
+      </div>
+    </nav>
+
+    <header class="lesson-header">
+      <div class="meta-badges">
+        <span class="badge badge-accent">Phase 1: 基盤モデルと Write 側</span>
+        <span class="badge badge-accent">Lesson 02 / 16</span>
+        <span class="badge">所要 15〜25分</span>
+        <span class="badge badge-warm">基準: PostgreSQL &times; FINOS CDM 6.34.0</span>
+      </div>
+      <h1>FINOS CDM <code>WorkflowStep</code> &times; Fat Event 方式と非同期 CQRS を選ぶ理由</h1>
+      <p class="lesson-subtitle"><a href="0001-pure-event-sourcing-fundamentals.html">レッスン1</a> の純粋な Event Sourcing（Thin Event）を基準点に、CDM 6.34.0 の <code>WorkflowStep</code> を丸ごと追記する Fat Event 方式と非同期 CQRS を採る根拠、および引き受ける4つの代償を整理します。</p>
+    </header>
+
+    <div class="goal-box">
+      <div class="goal-label">このレッスンで得る1つの確かな前進</div>
+      <p>レッスン1の純粋な Event Sourcing（Thin Event）や CRUD＋状態のバージョニングと対比しながら、<strong>FINOS CDM 6.34.0 の <code>WorkflowStep</code> に Fat Event 方式 ＋ 非同期 CQRS を採る根拠</strong>と、<strong>引き受ける4つの代償・適用限界</strong>を説明できる。</p>
+    </div>
+
+    <!-- Section 1 -->
+    <section>
+      <h2><span class="section-num">01</span>純粋な Event Sourcing（Thin Event）から CDM <code>WorkflowStep</code> Fat Event 方式へ</h2>
+      <p>
+        <a href="0001-pure-event-sourcing-fundamentals.html">レッスン1</a> では、最小限の業務事実（<strong>Thin Event</strong>）を積み上げて状態を再構築する「純粋な Event Sourcing」を確認しました。では、本コースの題材である <strong>FINOS CDM 6.34.0</strong> の <code>WorkflowStep</code> を RDB に永続化するときはどうなるでしょうか。まず、永続化設計に直結する <code>WorkflowStep</code> の骨格を確認します<span class="citation"><a href="#ref-2">[2]</a></span><span class="citation"><a href="#ref-3">[3]</a></span><span class="citation"><a href="#ref-4">[4]</a></span>。
+      </p>
+
+      <div class="model-sketch" aria-label="FINOS CDM WorkflowStep の主要構造（概念図）">type WorkflowStep: [metadata key] [rootType]
+    businessEvent                     BusinessEvent (0..1)       // 承認・実行済みの確定イベント
+    counterpartyPositionBusinessEvent &hellip; (0..1)
+    proposedEvent                     EventInstruction (0..1)    // 提案・交渉中の指示（businessEvent と排他）
+    rejected                          boolean (0..1)             // 提案却下フラグ
+    approval                          WorkflowStepApproval (0..*)
+    previousWorkflowStep              WorkflowStep (0..1)        // [metadata reference] による先行ステップ連鎖</div>
+
+      <p>
+        本コースで採用する <strong>Fat Event 方式</strong>は、独自の最小差分イベントを別途発明するのではなく、<strong>この <code>WorkflowStep</code> を不変の Fat Event として Event Store（PostgreSQL JSONB）に追記する</strong>設計です。レッスン1の純粋な Thin Event 方式と比べると、特徴の違いがはっきり見えます。
+      </p>
+
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 22%;">比較軸</th>
+              <th style="width: 39%;">純粋な Event Sourcing（Thin Event）</th>
+              <th style="width: 39%;">CDM <code>WorkflowStep</code> Fat Event 方式</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">イベントの中身</th>
+              <td>最小限の業務事実・差分パラメータのみ（例: 入金額 <code>+100</code>）</td>
+              <td><code>WorkflowStep</code> 一式（<code>BusinessEvent</code> / <code>TradeState</code> 等や提案・承認情報まで内包）</td>
+            </tr>
+            <tr>
+              <th scope="row">状態復元コスト</th>
+              <td>履歴が長くなるほど先頭からの畳み込みが重く、スナップショットが要りやすい</td>
+              <td>最新ステップ内に結果状態が多く含まれ、状態復元コストを抑えやすい</td>
+            </tr>
+            <tr>
+              <th scope="row">CDM との整合</th>
+              <td>CDM 表現から最小差分を抽出し直す変換設計が別途必要になる</td>
+              <td><code>previousWorkflowStep</code> で積み上げる CDM 本来の不変構造とそのまま一致</td>
+            </tr>
+            <tr>
+              <th scope="row">主な代償</th>
+              <td>イベント単体で現在状態を把握しにくく、復元ロジックへの依存が強い</td>
+              <td>ペイロード肥大化、差分抽出の手間、将来の CDM スキーマ進化の影響大（<strong>レッスン5</strong>で深掘り）</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>なぜ「CRUD＋状態のバージョニング」ではなく <code>WorkflowStep</code> の Event Sourcing なのか</h3>
+      <p>
+        Fat Event 方式は「最新ステップに最新状態が入っている」ため、見かけ上は <a href="0001-pure-event-sourcing-fundamentals.html">レッスン1</a> で扱った <strong>CRUD＋状態のバージョニング</strong>と似ています。それでも Event Sourcing を選ぶ主な根拠は次の3点です。
+      </p>
+      <ol>
+        <li><strong>業務経緯（Why）を第一級の正本にできる</strong>：確定後の取引スナップショットだけでなく、<code>proposedEvent</code>・<code>approval</code>・<code>rejected</code>・<code>businessEvent</code>（どの命令で遷移したか）という提案〜却下〜確定の経緯が、そのまま1つの不変事実として残ります<span class="citation"><a href="#ref-2">[2]</a></span><span class="citation"><a href="#ref-4">[4]</a></span>。</li>
+        <li><strong>複数取引に跨る1つの業務事実を分断せず保持できる</strong>：Allocation や Novation のように「1つの業務イベントで複数取引が同時に変化する」関係を、エンティティ行単位の世代管理と違い、1つの <code>WorkflowStep</code>（<code>BusinessEvent</code>）として包めます（ストリーム境界の設計は<strong>レッスン3</strong>）。</li>
+        <li><strong>追記専用ストアから Read Model・外部連携へ素直に展開できる</strong>：Write 側を不変イベントの追記に専念させることで、後から多様な読み取りビューを生やしたり、将来の Kafka 連携（Phase 3）へ繋げたりしやすくなります。</li>
+      </ol>
+    </section>
+
+    <!-- Section 2 -->
+    <section>
+      <h2><span class="section-num">02</span>なぜ非同期 CQRS を組み合わせるか — 3種の Read Model と同期結合の課題</h2>
+      <p>
+        不変の <code>WorkflowStep</code> JSONB を積み上げる Event Store は、<strong>書き込みと監査保存には強い</strong>一方、<strong>そのままでは多様な読み取りクエリに向きません</strong>。実務では少なくとも次の3類型のビューが求められます。
+      </p>
+      <ul>
+        <li><strong>① 最新状態ビュー</strong>：現在の有効な取引一覧や最新の経済条件を素早く引く。</li>
+        <li><strong>② Lineage 監査ビュー</strong>：ある取引・ワークフローに至る <code>previousWorkflowStep</code> の系譜と承認経緯を辿る。</li>
+        <li><strong>③ 横断検索・集計ビュー</strong>：カウンターパーティ別・日付別・商品属性別のフィルタ検索や集計を行う。</li>
+      </ul>
+      <p>
+        これらを満たすために CQRS で読み取りモデル（Read Model）を分離します。さらに<strong>更新を同期トランザクションではなく非同期 Projection にする</strong>理由は明確です。Martin Fowler が指摘する通り CQRS は特定の境界コンテキストに限って適用すべき重い道具<span class="citation"><a href="#ref-1">[1]</a></span>ですが、採用した境界内で同期トランザクションに押し込むと、書き込み遅延・ロック競合・障害波及が起き、新ビュー追加のたびに Write 側へ改修影響や負荷が波及します。将来の Kafka イベントバス連携とも相容れません。
+      </p>
+
+      <figure class="diagram-figure">
+        <svg viewBox="0 0 760 285" role="img" aria-labelledby="diag-l2-title diag-l2-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="diag-l2-title">同期トランザクション結合と非同期 CQRS の構造比較</title>
+          <desc id="diag-l2-desc">左側は Event Store 追記と3種の Read Model 更新を単一同期トランザクションに押し込み、遅延・ロック競合・障害波及を招くアンチパターン。右側は Event Store を正本として非同期 Projection で3種の Read Model を独立更新する推奨構造。</desc>
+          <defs>
+            <marker id="arrow-l2-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f4e5f"/>
+            </marker>
+            <marker id="arrow-l2-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#9e3b24"/>
+            </marker>
+          </defs>
+
+          <!-- Left panel: Sync transaction antipattern -->
+          <rect x="10" y="10" width="315" height="265" rx="8" fill="#f7eae6" stroke="#e4c4bc" stroke-width="1.2"/>
+          <text x="167" y="34" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#9e3b24">アンチパターン：単一同期トランザクション結合</text>
+          <text x="167" y="51" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#781f1e">Event Store ＋ 全ビュー更新を1トランザクションで強制</text>
+
+          <rect x="26" y="70" width="283" height="162" rx="7" fill="none" stroke="#a62c2b" stroke-width="1.5" stroke-dasharray="5 3"/>
+          <text x="167" y="88" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#a62c2b">BEGIN &hellip; COMMIT（ロック保持・強結合）</text>
+
+          <rect x="42" y="108" width="96" height="88" rx="5" fill="#ffffff" stroke="#a62c2b" stroke-width="1.3"/>
+          <text x="90" y="140" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#781f1e">Event Store</text>
+          <text x="90" y="158" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#555d58">WorkflowStep</text>
+          <text x="90" y="173" text-anchor="middle" font-family="sans-serif" font-size="8.8" fill="#555d58">追記</text>
+
+          <line x1="138" y1="126" x2="176" y2="118" stroke="#9e3b24" stroke-width="1.5" marker-end="url(#arrow-l2-warn)"/>
+          <line x1="138" y1="152" x2="176" y2="152" stroke="#9e3b24" stroke-width="1.5" marker-end="url(#arrow-l2-warn)"/>
+          <line x1="138" y1="178" x2="176" y2="188" stroke="#9e3b24" stroke-width="1.5" marker-end="url(#arrow-l2-warn)"/>
+
+          <rect x="179" y="100" width="114" height="32" rx="4" fill="#ffffff" stroke="#a62c2b" stroke-width="1.1"/>
+          <text x="236" y="120" text-anchor="middle" font-family="sans-serif" font-size="9.8" fill="#1e2320">① 最新状態ビュー</text>
+
+          <rect x="179" y="138" width="114" height="32" rx="4" fill="#ffffff" stroke="#a62c2b" stroke-width="1.1"/>
+          <text x="236" y="158" text-anchor="middle" font-family="sans-serif" font-size="9.8" fill="#1e2320">② Lineage 監査</text>
+
+          <rect x="179" y="176" width="114" height="32" rx="4" fill="#ffffff" stroke="#a62c2b" stroke-width="1.1"/>
+          <text x="236" y="196" text-anchor="middle" font-family="sans-serif" font-size="9.8" fill="#1e2320">③ 横断検索ビュー</text>
+
+          <text x="167" y="253" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="600" fill="#781f1e">遅延増大・ロック競合・1ビュー障害で更新停止</text>
+
+          <!-- Right panel: Recommended Async CQRS -->
+          <rect x="342" y="10" width="408" height="265" rx="8" fill="#eef4f6" stroke="#bfd2d8" stroke-width="1.2"/>
+          <text x="546" y="34" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#1f4e5f">採用基準：Fat Event 型 Event Sourcing ＋ 非同期 CQRS</text>
+          <text x="546" y="51" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#555d58">正本 = Event Store（不変 WorkflowStep 列）</text>
+
+          <rect x="362" y="76" width="106" height="42" rx="5" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.2"/>
+          <text x="415" y="94" text-anchor="middle" font-family="sans-serif" font-size="10.8" font-weight="600" fill="#1e2320">Command</text>
+          <text x="415" y="109" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#555d58">提案 / 承認 / 確定</text>
+
+          <line x1="415" y1="118" x2="415" y2="145" stroke="#1f4e5f" stroke-width="1.6" marker-end="url(#arrow-l2-ink)"/>
+          <text x="423" y="136" font-family="sans-serif" font-size="9" fill="#1f4e5f">追記のみ</text>
+
+          <rect x="356" y="148" width="118" height="92" rx="5" fill="#e6eff2" stroke="#1f4e5f" stroke-width="1.8"/>
+          <text x="415" y="168" text-anchor="middle" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#1f4e5f">Event Store</text>
+          <text x="415" y="182" text-anchor="middle" font-family="sans-serif" font-size="9.2" fill="#1f4e5f">（唯一の正本）</text>
+          <rect x="366" y="191" width="98" height="12" rx="2" fill="#ffffff" stroke="#1f4e5f" stroke-width="0.9"/>
+          <text x="415" y="200.5" text-anchor="middle" font-family="monospace" font-size="7.8" fill="#1e2320">WorkflowStep #1</text>
+          <rect x="366" y="206" width="98" height="12" rx="2" fill="#ffffff" stroke="#1f4e5f" stroke-width="0.9"/>
+          <text x="415" y="215.5" text-anchor="middle" font-family="monospace" font-size="7.8" fill="#1e2320">WorkflowStep #2</text>
+          <rect x="366" y="221" width="98" height="12" rx="2" fill="#ffffff" stroke="#1f4e5f" stroke-width="0.9"/>
+          <text x="415" y="230.5" text-anchor="middle" font-family="monospace" font-size="7.8" fill="#1e2320">WorkflowStep #3</text>
+
+          <line x1="474" y1="194" x2="504" y2="194" stroke="#1f4e5f" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-l2-ink)"/>
+          <text x="489" y="184" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#1f4e5f">非同期</text>
+
+          <rect x="507" y="166" width="80" height="56" rx="5" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.3"/>
+          <text x="547" y="190" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#1f4e5f">Projection</text>
+          <text x="547" y="206" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#555d58">再構築可能</text>
+
+          <line x1="587" y1="194" x2="602" y2="194" stroke="#1f4e5f" stroke-width="1.4"/>
+          <path d="M 602 194 V 104 H 614" fill="none" stroke="#1f4e5f" stroke-width="1.4" marker-end="url(#arrow-l2-ink)"/>
+          <line x1="602" y1="170" x2="614" y2="170" stroke="#1f4e5f" stroke-width="1.4" marker-end="url(#arrow-l2-ink)"/>
+          <path d="M 602 194 V 236 H 614" fill="none" stroke="#1f4e5f" stroke-width="1.4" marker-end="url(#arrow-l2-ink)"/>
+
+          <rect x="617" y="80" width="118" height="48" rx="5" fill="#ffffff" stroke="#216e4e" stroke-width="1.3"/>
+          <text x="676" y="101" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#216e4e">① 最新状態ビュー</text>
+          <text x="676" y="117" text-anchor="middle" font-family="sans-serif" font-size="8.7" fill="#555d58">派生（再構築可）</text>
+
+          <rect x="617" y="146" width="118" height="48" rx="5" fill="#ffffff" stroke="#216e4e" stroke-width="1.3"/>
+          <text x="676" y="167" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#216e4e">② Lineage 監査ビュー</text>
+          <text x="676" y="183" text-anchor="middle" font-family="sans-serif" font-size="8.7" fill="#555d58">系譜・承認経緯追跡</text>
+
+          <rect x="617" y="212" width="118" height="48" rx="5" fill="#ffffff" stroke="#216e4e" stroke-width="1.3"/>
+          <text x="676" y="233" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#216e4e">③ 横断検索ビュー</text>
+          <text x="676" y="249" text-anchor="middle" font-family="sans-serif" font-size="8.7" fill="#555d58">検索・集計に特化</text>
+
+          <text x="580" y="69" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#555d58">※ 書き込みと疎結合にし結果整合性で追従</text>
+        </svg>
+        <figcaption>図1：Write 側（<code>WorkflowStep</code> の不変追記）と3種の Read Model 更新を同期トランザクションで結合せず、非同期 Projection で分離する構造。新ビューの追加・再構築を業務更新から切り離せる。</figcaption>
+      </figure>
+    </section>
+
+    <!-- Section 3 -->
+    <section>
+      <h2><span class="section-num">03</span>引き受ける4つの代償（レッスン3〜14 の設計地図）</h2>
+      <p>
+        Fat Event 方式の Event Sourcing ＋ 非同期 CQRS を選ぶということは、次の<strong>4つの設計課題を自前で引き受ける意思決定</strong>でもあります。この先のレッスンで1つずつ設計判断の軸を固めていきます。
+      </p>
+
+      <div class="tradeoff-grid">
+        <div class="tradeoff-card">
+          <div class="tc-head">
+            <span class="tc-title">① 結果整合性と反映ラグ</span>
+            <span class="tc-lesson">レッスン9</span>
+          </div>
+          <p><code>WorkflowStep</code> 追記直後、Read Model にまだ反映されていない瞬間が生まれます。ユーザーが自分の更新結果を直後に確認できない問題（Read-your-own-writes）への UX/API 設計上の対処が必要です。</p>
+        </div>
+
+        <div class="tradeoff-card">
+          <div class="tc-head">
+            <span class="tc-title">② ストリーム境界と二重整合</span>
+            <span class="tc-lesson">レッスン3〜4</span>
+          </div>
+          <p>Allocation や Novation のように複数取引へ跨る系譜をどうストリームに切るか。また CDM の <code>previousWorkflowStep</code> 連鎖と RDB <code>stream_version</code> 楽観ロックの責務分担を明確にする必要があります。</p>
+        </div>
+
+        <div class="tradeoff-card">
+          <div class="tc-head">
+            <span class="tc-title">③ Fat Event 肥大化とスキーマ進化</span>
+            <span class="tc-lesson">レッスン5, 13</span>
+          </div>
+          <p><code>WorkflowStep</code> ごと保存するため容量膨張や差分抽出の手間が増えます。Thin Event 方式との比較や、将来の CDM バージョン改定時の Upcasting・共存戦略を設計する必要があります。</p>
+        </div>
+
+        <div class="tradeoff-card">
+          <div class="tc-head">
+            <span class="tc-title">④ 冪等性・順序保証・再構築</span>
+            <span class="tc-lesson">レッスン7〜8, 11〜14</span>
+          </div>
+          <p>非同期 Projection は重複配送や順序問題（RDB 採番の可視性ギャップ、Kafka パーティション設計）を前提とした冪等設計と、安全な全件リプレイ戦略を備える必要があります。</p>
+        </div>
+      </div>
+
+      <div class="callout callout-cdm">
+        <div class="callout-title">設計レビューで確認すべき3つの問い</div>
+        <p>
+          ここまでの要点（<a href="../reference/decision-matrix.html">設計判断マトリクス</a>・<a href="../reference/failure-modes.html">障害モード一覧</a> と連動）を実務の言葉にすると、次の3点を根拠つきで語れればレッスン1〜2は完了です。<br>
+          ① なぜ状態のバージョニングではなく Event Sourcing か？　② どの Bounded Context に限定適用するか？　③ なぜ同期ではなく非同期 Projection か？
+        </p>
+      </div>
+    </section>
+
+    <!-- Section 4: Interactive Exercises -->
+    <section class="exercise-section" id="exercises">
+      <h2><span class="section-num">04</span>インタラクティブ演習（全7問・即時フィードバック）</h2>
+      <p>
+        レッスン1の振り返り1問と、CDM <code>WorkflowStep</code> の責務分離・設計判断・障害診断6問です。選択肢ごとの解説まで確認して理解を定着させましょう。
+      </p>
+
+      <div class="quiz-scorebar">
+        <div class="score-stats">
+          <span data-quiz-score>回答済み 0 / 7 ・ 正解 0</span>
+          <span class="score-badge" data-quiz-status>未着手</span>
+        </div>
+        <button type="button" class="quiz-reset-btn" data-quiz-reset>演習をリセットして解き直す</button>
+      </div>
+
+      <!-- Retrieval Practice from Lesson 1 -->
+      <h3>振り返りクイズ（レッスン1からの想起・1問）</h3>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="2">
+        <div class="quiz-meta">振り返り ・ レッスン1の復習</div>
+        <div class="quiz-prompt">「CRUD＋状態のバージョニング（同一トランザクションで過去スナップショット行を追記する方式）」と比べて、Event Sourcing が本質的に優位に立つ条件はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="現在状態の主キー検索だけであれば、通常の CRUD＋状態のバージョニングの方がインデックス設計も単純で高速です。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">現在状態の主キー検索を最小のインデックス構成で高速化したい場合</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="非同期 CQRS を伴う Event Sourcing では反映ラグ（結果整合性）が発生します。遅延ゼロの即時整合性が最優先なら逆の選択になり得ます。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">書き込み直後の参照画面で常に遅延ゼロの即時整合性を保ちたい場合</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="結果スナップショット（What）だけでは落ちやすい「変更の意図・却下経緯（Why）」や「複数取引に跨る1つの業務事実」を正本として残したいときに Event Sourcing が適しています。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">変更の業務経緯や複数取引に跨る業務事実を正本として残したい場合</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="過去の不変イベントは書き換えにくいため、スキーマ改定時の後方互換性・Upcasting 戦略はむしろ重要な設計課題になります。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">将来のスキーマ改定時に過去データ互換性の考慮を不要にしたい場合</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <!-- Exercise A: Responsibility Classification -->
+      <h3>演習 A：責務・境界の切り分け（3問）</h3>
+      <p>次の各要素がアーキテクチャ上のどの責務に該当するか選んでください。</p>
+
+      <div class="classify-list" data-quiz="classify">
+        <div class="classify-item" data-answer="Write 側（Event Store）" data-explanation="提案・承認・却下・確定を含む不変の WorkflowStep を追記専用で保持し、すべてのビューが派生する唯一の正本となるのが Event Store です。">
+          <div class="classify-stem"><span class="classify-num">問1</span>提案・承認・却下・確定を含む不変の <code>WorkflowStep</code> JSONB を追記専用で保持し、唯一の正本とする。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="Write 側（Event Store）">Write 側（Event Store）</button>
+            <button type="button" class="choice-btn" data-value="Read Model（最新状態ビュー）">Read Model（最新状態ビュー）</button>
+            <button type="button" class="choice-btn" data-value="Read Model（Lineage 監査ビュー）">Read Model（Lineage 監査ビュー）</button>
+            <button type="button" class="choice-btn" data-value="通常 CRUD（対象外境界）">通常 CRUD（対象外境界）</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+
+        <div class="classify-item" data-answer="通常 CRUD（対象外境界）" data-explanation="単純な参照マスタに Event Sourcing ＋ CQRS を持ち込むと過剰複雑性になります。Bounded Context を区切り通常の CRUD に留めます。">
+          <div class="classify-stem"><span class="classify-num">問2</span>画面表示用の通貨コードや祝日カレンダーなど、経緯追跡も多面的検索も不要な単純マスタを管理する。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="Write 側（Event Store）">Write 側（Event Store）</button>
+            <button type="button" class="choice-btn" data-value="Read Model（最新状態ビュー）">Read Model（最新状態ビュー）</button>
+            <button type="button" class="choice-btn" data-value="Read Model（Lineage 監査ビュー）">Read Model（Lineage 監査ビュー）</button>
+            <button type="button" class="choice-btn" data-value="通常 CRUD（対象外境界）">通常 CRUD（対象外境界）</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+
+        <div class="classify-item" data-answer="Read Model（Lineage 監査ビュー）" data-explanation="previousWorkflowStep の参照連鎖と承認履歴の追跡に特化した派生ビューは、3類型のうちの Lineage 監査ビューに当たります。">
+          <div class="classify-stem"><span class="classify-num">問3</span>特定の約定に至る <code>previousWorkflowStep</code> の参照連鎖と承認履歴を一覧表示するために最適化された派生テーブル。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="Write 側（Event Store）">Write 側（Event Store）</button>
+            <button type="button" class="choice-btn" data-value="Read Model（最新状態ビュー）">Read Model（最新状態ビュー）</button>
+            <button type="button" class="choice-btn" data-value="Read Model（Lineage 監査ビュー）">Read Model（Lineage 監査ビュー）</button>
+            <button type="button" class="choice-btn" data-value="通常 CRUD（対象外境界）">通常 CRUD（対象外境界）</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <!-- Exercise B: Architecture Decision Quiz -->
+      <h3>演習 B：アーキテクチャ意思決定クイズ（2問）</h3>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="3">
+        <div class="quiz-meta">問1 ・ 適用境界の判断</div>
+        <div class="quiz-prompt">FINOS CDM を採用するプラットフォームにおいて、次の4つの境界コンテキストのうち「Event Sourcing ＋ 非同期 CQRS を導入せず、通常の CRUD に留めるべき」最も妥当な候補はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="提案から約定・更改までの全経緯を監査再現する領域は、WorkflowStep の Fat Event 永続化の効果が出やすい中核候補です。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">取引の提案から約定・更改まで全履歴を監査再現するワークフロー管理</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="複数取引に跨る系譜を時系列で追跡するライフサイクル基盤は、不変ステップ連鎖と Lineage 監査ビューの恩恵を大きく受けます。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">複数取引に跨る配分や変更の系譜を時系列で追跡するライフサイクル基盤</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="後から多様な読み取りビューを追加・再構築したい約定ストアは、不変イベント列から独立 Projection を生やせる Event Sourcing ＋ CQRS の強みが活きます。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">規制報告や検索など多様な読み取りビューを後から追加する約定ストア</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="単純な参照マスタはドメインの複雑性も多様な読み取り要件も乏しく、Fowler が警告する過剰適用の典型です。通常の CRUD に留めるべきです。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">画面表示用の通貨コードや祝日カレンダーを管理する単純な参照マスタ</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="0">
+        <div class="quiz-meta">問2 ・ 採用根拠の本質</div>
+        <div class="quiz-prompt"><code>WorkflowStep</code>（Fat Event 方式）の永続化で、Event Sourcing ＋ 非同期 CQRS を選ぶ設計根拠として最も本質的なものはどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="不変ステップ列を唯一の正本として業務経緯・複数取引事実を保ちつつ、最新状態・Lineage・検索の3ビューを独立した非同期 Projection として最適化・追加できる点が本質です。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">不変ステップ列を正本としつつ用途別ビューを独立最適化できるため</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="非同期 CQRS では書き込み直後に Read Model の反映ラグ（結果整合性）が生じます。強い即時整合性が目的なら反対の選択になります。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">書き込み直後の参照画面でも常に強い即時整合性を保証できるため</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="特に Fat Event 方式ではペイロードが膨らみ容量消費は増えやすく、運用・概念の複雑性も CRUD より高くなります。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">データベースの容量消費と運用設計の複雑さを大きく削減できるため</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="過去の不変イベントは書き換えにくいため、CDM バージョン改定時の互換性（Upcasting や共存）はむしろ重要な課題です（レッスン5で詳述）。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">将来的なスキーマ変更時に過去データの移行作業が不要になるため</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <!-- Exercise C: Failure Scenario Diagnosis -->
+      <h3>演習 C：障害・破綻シナリオ診断（1問）</h3>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="1">
+        <div class="quiz-meta">問1 ・ 同期結合の破綻</div>
+        <div class="quiz-prompt"><code>WorkflowStep</code> の Event Store 追記と、3種の Read Model（最新状態・Lineage 監査・横断検索）の更新を、すべて単一の RDB 同期トランザクションに押し込んだ。トラフィック増加や新ビュー追加時に最初に顕在化する破綻はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="単一の同期トランザクションで同時に更新しているため、書き込み直後に古くなる結果整合性の問題自体は起きにくくなります（その代償として結合破綻が起きます）。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">書き込み直後に最新状態ビューが古くなる結果整合性の問題が起きる</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="トランザクションが全ビュー更新を背負うため遅延とロック競合が増大し、新ビュー追加や1ビューの不具合が Write 側の業務更新に直接影響し、失敗時は更新全体がロールバックされます。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">書き込み遅延とロック競合が増大しビュー追加の度に更新側が壊れる</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="同期トランザクションに押し込むこと自体が、過去の追記専用ステップ列を自動的に上書きする直接原因にはなりません。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">過去のステップ列が自動的に上書きされて監査証跡が失われてしまう</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="同一 RDB トランザクション内にあるため、イベント欠損や恒常的な不整合はむしろ非同期構成でこそ明示的対処（冪等性・可視性ギャップ）が必要になる論点です。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">更新側と参照側の間で常にデータ不整合やイベント欠損が発生する</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+    </section>
+
+    <!-- Primary Sources -->
+    <section>
+      <div class="callout callout-source">
+        <div class="callout-title">おすすめ一次資料（Primary Sources）</div>
+        <p>CDM の <code>WorkflowStep</code> 周りの構造と CQRS の適用判断について、公式・原典資料で確認できます。</p>
+        <ul>
+          <li><strong>推奨</strong>：<a href="https://cdm.finos.org/docs/event-model" target="_blank" rel="noopener noreferrer">FINOS CDM Event Model</a>（<code>WorkflowStep</code>・<code>BusinessEvent</code>・<code>previousWorkflowStep</code>）</li>
+          <li><strong>補助</strong>：<a href="https://cdm.finos.org/docs/process-model" target="_blank" rel="noopener noreferrer">FINOS CDM Process Model</a> / <a href="https://cdm.finos.org/docs/pre-trade-processing" target="_blank" rel="noopener noreferrer">Pre-trade Processing</a>（提案〜承認〜確定の流れ）</li>
+          <li><strong>補助</strong>：<a href="https://martinfowler.com/bliki/CQRS.html" target="_blank" rel="noopener noreferrer">CQRS — Martin Fowler</a>（読み書き分離の原則と適用境界）</li>
+        </ul>
+      </div>
+
+      <div class="callout callout-teacher">
+        <div class="callout-title">先生（エージェント）への質問リマインダー</div>
+        <p>
+          レッスン1・2の両方を終えたら、<strong>スコア・迷った問題・Thin Event と Fat Event のどちらが気になっているか</strong>をチャットで共有してください。理解度を確認して学習記録を残したうえで、次の <strong>レッスン3：ストリーム境界の設計</strong> へ進みましょう。
+        </p>
+      </div>
+    </section>
+
+    <!-- Citations List -->
+    <section>
+      <h2>出典一覧</h2>
+      <ol class="references-list">
+        <li id="ref-1"><a href="https://martinfowler.com/bliki/CQRS.html" target="_blank" rel="noopener noreferrer">Martin Fowler — CQRS</a></li>
+        <li id="ref-2"><a href="https://cdm.finos.org/docs/event-model" target="_blank" rel="noopener noreferrer">FINOS Common Domain Model — Event Model</a></li>
+        <li id="ref-3"><a href="https://cdm.finos.org/docs/process-model" target="_blank" rel="noopener noreferrer">FINOS Common Domain Model — Process Model</a></li>
+        <li id="ref-4"><a href="https://cdm.finos.org/docs/pre-trade-processing" target="_blank" rel="noopener noreferrer">FINOS Common Domain Model — Pre-trade Processing</a></li>
+        <li id="ref-5"><a href="https://github.com/finos/common-domain-model" target="_blank" rel="noopener noreferrer">FINOS Common Domain Model — GitHub Repository</a></li>
+      </ol>
+    </section>
+
+    <footer class="lesson-footer">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>前後のレッスン</h4>
+          <ul>
+            <li>← <a href="0001-pure-event-sourcing-fundamentals.html">レッスン1：純粋な Event Sourcing の本質と位置づけ</a></li>
+            <li>→ <a href="0003-stream-boundary-design.html">レッスン3：ストリーム境界の設計（取引単位 vs ワークフロー単位、Allocation / Novation で複数取引に跨るライフサイクル）</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>関連リファレンス</h4>
+          <ul>
+            <li><a href="../reference/glossary.html">用語集（Glossary）</a></li>
+            <li><a href="../reference/decision-matrix.html">設計判断マトリクス</a></li>
+            <li><a href="../reference/failure-modes.html">落とし穴・障害モード一覧</a></li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

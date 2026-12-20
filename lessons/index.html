@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>カリキュラム一覧 — FINOS CDM &times; Event Sourcing &times; 非同期 CQRS 設計講座</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+  <div class="page-shell">
+    <nav class="site-nav" aria-label="コースナビゲーション">
+      <a class="nav-brand" href="index.html">CDM &times; Event Sourcing / CQRS 設計講座</a>
+      <div class="nav-links">
+        <a href="index.html" aria-current="page">カリキュラム</a>
+        <a href="0001-pure-event-sourcing-fundamentals.html">レッスン1</a>
+        <a href="0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>
+        <a href="0003-stream-boundary-design.html">レッスン3</a>
+        <a href="0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a>
+        <a href="../reference/glossary.html">用語集</a>
+        <a href="../reference/decision-matrix.html">設計判断マトリクス</a>
+        <a href="../reference/failure-modes.html">障害モード一覧</a>
+      </div>
+    </nav>
+
+    <header class="lesson-header">
+      <div class="meta-badges">
+        <span class="badge badge-accent">全16レッスン・4フェーズ</span>
+        <span class="badge badge-accent">公開済み 4 / 16</span>
+        <span class="badge">1回 15〜30分</span>
+        <span class="badge badge-warm">基準: PostgreSQL &times; FINOS CDM 6.34.0</span>
+      </div>
+      <h1>カリキュラム一覧</h1>
+      <p class="lesson-subtitle">FINOS CDM 6.34.0 の <code>WorkflowStep</code> を不変の Fat Event として RDB 上の Event Sourcing &times; 非同期 CQRS（および Kafka Event Bus 連携）で永続化するための全16レッスン・ロードマップです。</p>
+    </header>
+
+    <div class="goal-box">
+      <div class="goal-label">コースのゴールと方針</div>
+      <p>
+        設計判断と概念理解に特化し（実コードや DDL の実装演習は行わない）、<strong>アーキテクチャ設計書（ADR・論理スキーマ・非同期 Projection / Kafka Event Bus 設計・トレードオフ評価）を自力で書き、レビューで根拠を説明できること</strong>を目指します。前提は <strong>Fat Event 方式</strong>（<code>WorkflowStep</code> を不変イベントとして Event Store に追記）です。
+      </p>
+    </div>
+
+    <div class="progress-summary" aria-label="コース進捗">
+      <div class="progress-meta">
+        <span class="progress-stats">公開進捗: 4 / 16 レッスン（25.0%）</span>
+        <a class="lesson-open-link" href="0004-rdb-event-store-schema-and-concurrency.html">現在の最新レッスンを開く: レッスン4 →</a>
+      </div>
+      <div class="progress-track" role="progressbar" aria-valuenow="4" aria-valuemin="0" aria-valuemax="16" aria-label="16レッスン中4レッスン公開済み">
+        <div class="progress-fill" style="width: 25%;"></div>
+      </div>
+    </div>
+
+    <section aria-labelledby="phase-1">
+      <h2 id="phase-1"><span class="section-num">Phase 1</span>基盤モデルと Write 側（純粋な Event Sourcing → RDB Event Store &times; CDM <code>WorkflowStep</code>）</h2>
+      <p class="phase-intro">純粋な Event Sourcing の基準点を先に固めたうえで、CDM <code>WorkflowStep</code> の Fat Event 永続化・ストリーム境界・排他制御・スキーマ進化の判断軸を学びます。</p>
+      <ol class="curriculum-list">
+        <li class="curriculum-item is-ready">
+          <div class="lesson-code">レッスン1</div>
+          <div class="lesson-main">
+            <a class="lesson-title" href="0001-pure-event-sourcing-fundamentals.html">純粋な Event Sourcing の本質と位置づけ</a>
+            <p class="lesson-desc">正本逆転・イベント列からの状態再現、CRUD＋変更ログ vs CRUD＋状態のバージョニング vs Event Sourcing、Event-Driven 4類型と CQRS の適用境界。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-ready">公開済み</span>
+            <a class="lesson-open-link" href="0001-pure-event-sourcing-fundamentals.html">開く →</a>
+          </div>
+        </li>
+        <li class="curriculum-item is-ready">
+          <div class="lesson-code">レッスン2</div>
+          <div class="lesson-main">
+            <a class="lesson-title" href="0002-cdm-workflowstep-fat-event-and-async-cqrs.html">FINOS CDM <code>WorkflowStep</code> &times; Fat Event 方式と非同期 CQRS を選ぶ理由</a>
+            <p class="lesson-desc">純粋な Event Sourcing の Thin Event との対比、CDM 6.34.0 <code>WorkflowStep</code> の不変構造と相性、3種の Read Model と非同期分離、引き受ける4つの代償。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-ready">公開済み</span>
+            <a class="lesson-open-link" href="0002-cdm-workflowstep-fat-event-and-async-cqrs.html">開く →</a>
+          </div>
+        </li>
+        <li class="curriculum-item is-ready">
+          <div class="lesson-code">レッスン3</div>
+          <div class="lesson-main">
+            <a class="lesson-title" href="0003-stream-boundary-design.html">Event Stream の正体とストリーム境界の設計</a>
+            <p class="lesson-desc">Event Stream の構造・始まりと終わり・Load/Decide/Append サイクル、FINOS CDM の直交する2本の鎖、Allocation / Novation / Compression の境界設計、Write 側境界と Read 側 Lineage ビューの分離。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-ready">公開済み</span>
+            <a class="lesson-open-link" href="0003-stream-boundary-design.html">開く →</a>
+          </div>
+        </li>
+        <li class="curriculum-item is-ready">
+          <div class="lesson-code">レッスン4</div>
+          <div class="lesson-main">
+            <a class="lesson-title" href="0004-rdb-event-store-schema-and-concurrency.html">RDB Event Store の論理構造と排他制御</a>
+            <p class="lesson-desc"><code>stream_id</code> &times; <code>stream_version</code> 楽観ロック、<code>previousWorkflowStep</code> 連鎖との整合、<code>global_position</code>、JSONB vs 正規化。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-ready">公開済み</span>
+            <a class="lesson-open-link" href="0004-rdb-event-store-schema-and-concurrency.html">開く →</a>
+          </div>
+        </li>
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン5</div>
+          <div class="lesson-main">
+            <span class="lesson-title">Fat Event 方式の代償・純粋な Event Sourcing との比較・CDM スキーマ進化</span>
+            <p class="lesson-desc">Fat vs Thin（<code>before</code>/<code>after</code> の <code>TradeState</code> を除いた <code>PrimitiveInstruction</code> ベース等）の比較・選定、状態復元とスナップショットの要否、CDM 6.34.0 からのモデル改定時の Upcasting・共存戦略。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section aria-labelledby="phase-2">
+      <h2 id="phase-2"><span class="section-num">Phase 2</span>非同期 CQRS の本質（RDB 完結型を基準モデルとして）</h2>
+      <p class="phase-intro">外部ブローカーなしの RDB 完結型を基準モデルに、Read Model 設計・可視性ギャップ・冪等性・結果整合性の本質を押さえます。</p>
+      <ol class="curriculum-list">
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン6</div>
+          <div class="lesson-main">
+            <span class="lesson-title">CQRS の分離原則と3種の Read Model 設計</span>
+            <p class="lesson-desc">最新状態ビュー／Lineage 監査ビュー／横断検索ビュー、<code>[metadata reference]</code> の解決方針。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン7</div>
+          <div class="lesson-main">
+            <span class="lesson-title">RDB 完結型の非同期 Projection メカニズム</span>
+            <p class="lesson-desc">グローバル連番＋Checkpoint ポーリング、コミット順序と採番順序のギャップ＝トランザクション可視性の課題。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン8</div>
+          <div class="lesson-main">
+            <span class="lesson-title">冪等性・順序保証・Projection 再構築</span>
+            <p class="lesson-desc">At-least-once 前提の冪等設計、ストリーム内順序 vs グローバル順序、全件リプレイと無停止切替。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン9</div>
+          <div class="lesson-main">
+            <span class="lesson-title">結果整合性と Read-your-own-writes 対処</span>
+            <p class="lesson-desc">反映ラグへの UX/API 設計パターン、同期/非同期の境界線判断。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section aria-labelledby="phase-3">
+      <h2 id="phase-3"><span class="section-num">Phase 3</span>Kafka を使った Event Bus アーキテクチャ</h2>
+      <p class="phase-intro">RDB ポーリングとの対応関係から Kafka の基本を学び、Dual-Write 回避・パーティション・ペイロード契約・障害設計へ進みます。</p>
+      <ol class="curriculum-list">
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン10</div>
+          <div class="lesson-main">
+            <span class="lesson-title">Kafka の基本メンタルモデル</span>
+            <p class="lesson-desc">分散コミットログとしての Topic / Partition / Offset / Consumer Group と、RDB ポーリング＋Checkpoint との対応関係。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン11</div>
+          <div class="lesson-main">
+            <span class="lesson-title">Dual-Write 問題と Transactional Outbox</span>
+            <p class="lesson-desc">RDB Event Store と Kafka を壊さず繋ぐ仕組み、Outbox リレー vs CDC/Debezium の選定基準。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン12</div>
+          <div class="lesson-main">
+            <span class="lesson-title">Kafka パーティション設計と順序・スケーラビリティ</span>
+            <p class="lesson-desc">パーティションキー選定、ストリーム単位の順序保証、ホットパーティション・リバランス時の挙動。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン13</div>
+          <div class="lesson-main">
+            <span class="lesson-title">Kafka ペイロード戦略とイベント契約</span>
+            <p class="lesson-desc">Fat <code>WorkflowStep</code> 配信 vs Claim-Check、内部イベントと外部公開イベントの分離、スキーマ互換性。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン14</div>
+          <div class="lesson-main">
+            <span class="lesson-title">Kafka ベース Projection の障害設計と正（Source of Truth）の所在</span>
+            <p class="lesson-desc">Poison Pill・リトライ・Dead Letter Topic、再構築時に RDB Event Store と Kafka のどちらを正とするか。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section aria-labelledby="phase-4">
+      <h2 id="phase-4"><span class="section-num">Phase 4</span>総合定着・アーキテクチャ設計統合</h2>
+      <p class="phase-intro">複数フェーズの概念を横断的に組み合わせ、破綻診断と ADR 作成演習で設計判断力を仕上げます。</p>
+      <ol class="curriculum-list">
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン15</div>
+          <div class="lesson-main">
+            <span class="lesson-title">複合障害・エッジケース横断診断</span>
+            <p class="lesson-desc">インターリービング演習：複数フェーズの概念が絡む破綻シナリオの原因特定と対策選定。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+        <li class="curriculum-item is-planned">
+          <div class="lesson-code">レッスン16</div>
+          <div class="lesson-main">
+            <span class="lesson-title">アーキテクチャ意思決定（ADR）総合設計演習</span>
+            <p class="lesson-desc">架空の業務・非機能要件に対し、ストリーム境界〜RDB完結 vs Kafka＋Outbox/CDC〜整合性戦略まで一貫した設計根拠を組み立てる。</p>
+          </div>
+          <div class="lesson-status">
+            <span class="status-badge status-badge-planned">予定</span>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section aria-labelledby="references-heading">
+      <h2 id="references-heading"><span class="section-num">Reference</span>リファレンス資料（段階的に拡充）</h2>
+      <p class="phase-intro">各レッスンの要点を圧縮し、設計レビューや復習で繰り返し参照できるよう育てていく3つの資料です。</p>
+      <div class="tradeoff-grid">
+        <div class="tradeoff-card">
+          <div class="tc-head">
+            <a class="tc-title" href="../reference/glossary.html">用語集（Glossary）</a>
+            <span class="tc-lesson">レッスン1〜</span>
+          </div>
+          <p>CDM / Event Sourcing / CQRS / Kafka で紛らわしい用語の統一定義。全レッスンで準拠します。</p>
+        </div>
+        <div class="tradeoff-card">
+          <div class="tc-head">
+            <a class="tc-title" href="../reference/decision-matrix.html">設計判断マトリクス</a>
+            <span class="tc-lesson">レッスン1〜</span>
+          </div>
+          <p>アーキテクチャ選定やレビューで根拠を説明するための比較軸とトレードオフ判断基準を蓄積します。</p>
+        </div>
+        <div class="tradeoff-card">
+          <div class="tc-head">
+            <a class="tc-title" href="../reference/failure-modes.html">落とし穴・障害モード一覧</a>
+            <span class="tc-lesson">レッスン1〜</span>
+          </div>
+          <p>「この制約を外すと何が壊れるか」を症状・根本原因・対策の観点で整理したチェックリストです。</p>
+        </div>
+      </div>
+    </section>
+
+    <footer class="lesson-footer">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>ロードマップの運用</h4>
+          <ul>
+            <li>この一覧は学習計画の地図です。理解度や関心に応じて <code>learning-records/</code> を更新しながら、スキップ・深掘り・組み替えを行います。</li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>対象範囲外（Out of scope）</h4>
+          <ul>
+            <li>実コード・DDL 実装や PoC 開発、本番運用の細部（監視・マルチリージョン分散・大規模シャーディング）、CDM 個別業務ロジックの網羅。</li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

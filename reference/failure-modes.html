@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>落とし穴・障害モード一覧（Failure Modes）— FINOS CDM &times; Event Sourcing &times; CQRS</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+  <div class="page-shell">
+    <nav class="site-nav" aria-label="コースナビゲーション">
+      <a class="nav-brand" href="../lessons/index.html">CDM &times; Event Sourcing / CQRS 設計講座</a>
+      <div class="nav-links">
+        <a href="../lessons/index.html">カリキュラム</a>
+        <a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>
+        <a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>
+        <a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>
+        <a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a>
+        <a href="glossary.html">用語集</a>
+        <a href="decision-matrix.html">設計判断マトリクス</a>
+        <a href="failure-modes.html" aria-current="page">障害モード一覧</a>
+      </div>
+    </nav>
+
+    <header class="lesson-header">
+      <div class="meta-badges">
+        <span class="badge badge-accent">Reference</span>
+        <span class="badge">基準: FINOS CDM 6.34.0 / PostgreSQL</span>
+        <span class="badge">最終更新: レッスン4</span>
+      </div>
+      <h1>落とし穴・障害モード一覧</h1>
+      <p class="lesson-subtitle">「ある制約を外したり設計判断を誤ったりすると何が壊れるか」を症状・原因・対策の観点で整理した一覧です（印刷対応）。</p>
+    </header>
+
+    <section>
+      <h2>Phase 1 基盤・アーキテクチャ選定の障害モード <span class="ref-group-label">レッスン1〜4</span></h2>
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 21%;">障害モード</th>
+              <th style="width: 24%;">症状・壊れ方</th>
+              <th style="width: 21%;">根本原因</th>
+              <th style="width: 20%;">対策の方向性</th>
+              <th style="width: 14%;">関連</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">
+                正本と変更ログの乖離
+                <br><span class="severity-tag severity-high">致命度: 高</span>
+              </th>
+              <td>最新状態のテーブルと変更ログテーブルの内容が食い違い、任意時点の状態を履歴から再現・説明できなくなる。</td>
+              <td>CRUD 更新を正本にし、変更ログを別処理（副次的記録）として後追い書き込みしている。</td>
+              <td>単純スナップショットなら同一トランザクションの状態バージョニングへ、業務経緯まで要るなら Event Sourcing へ切り替える。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                状態バージョニングへの業務経緯・複数エンティティ要件の無理押し
+                <br><span class="severity-tag severity-mid">致命度: 中</span>
+              </th>
+              <td>「なぜ値が変わったか（一部解約か誤入力訂正か）」や却下経緯、複数取引が同時変化する事実を後付けテーブルで補う必要が生じ、モデルが複雑化・破綻しやすい。</td>
+              <td>結果の状態（What）しか持たない世代テーブルに、業務上の意図（Why）や複数エンティティ横断の事実を押し込んでいる。</td>
+              <td>変更経緯・複数取引事実が本質となる領域では、<code>WorkflowStep</code> 等の不変イベント列を正本とする Event Sourcing を選ぶ。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>, <a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                CQRS / Event Sourcing の過剰適用
+                <br><span class="severity-tag severity-mid">致命度: 中</span>
+              </th>
+              <td>単純マスタ等の軽微な変更にもコマンド・イベント・Projection・結果整合性対処が必要になり、開発・保守コストが増加する。</td>
+              <td>Bounded Context を区切らず、システム全体へ一律に Event Sourcing / CQRS を導入している。</td>
+              <td>監査・系譜・読み取り多様性が必要な境界のみに限定適用し、他は CRUD や状態のバージョニングに留める。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>, <a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                Event-Driven 4パターンの用語混同
+                <br><span class="severity-tag severity-mid">致命度: 中</span>
+              </th>
+              <td>「イベント駆動にする」という合意のもと、設計者ごとに Event Notification / Event-Carried State Transfer / Event Sourcing / CQRS の前提がズレ、データ契約や整合性期待が破綻する。</td>
+              <td>目的も結合度も異なる4つのパターンを「Event-Driven」の1語で一括りに議論している。</td>
+              <td>レビューや ADR では4パターンを区別し、「正本はどこか」「イベントに何を載せるか」を明示する。</td>
+              <td><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1</a>, レッスン13</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                同期 Projection による書き込み結合破綻
+                <br><span class="severity-tag severity-high">致命度: 高</span>
+              </th>
+              <td>ビューが増えるたびに書き込み遅延とロック競合が悪化し、1つの Read Model 不具合が業務更新全体に影響し、失敗時は更新がロールバックされる。</td>
+              <td>Event Store 追記と全 Read Model の更新を単一の RDB 同期トランザクションに押し込んでいる。</td>
+              <td>Write と Read を非同期 Projection で分離し、Read 側の追加・再構築を Write 側から切り離す。</td>
+              <td><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>, レッスン7</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                過大なストリーム境界によるホットロック競合・肥大化
+                <br><span class="severity-tag severity-high">致命度: 高</span>
+              </th>
+              <td>無関係な取引や配分後子取引同士が同一 <code>stream_id</code> の最新バージョンを奪い合い、楽観ロック競合・リトライ嵐とストリームの無制限な肥大化が起きる。</td>
+              <td>カウンターパーティ単位・ポートフォリオ全体・永久的な親取引集約ストリームなど、Write 側の整合性境界を過度に広く切っている（Read 側の系譜追跡要件を Write 側へ持ち込んでいる）。</td>
+              <td>独立ライフサイクルへ分岐した子・新取引は個別ストリームへ切り出し、横断的な系譜グラフは Read 側の Lineage 監査ビューで連結する。</td>
+              <td><a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>, <a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                複数取引イベントの単純複製による二重計上・整合性崩壊
+                <br><span class="severity-tag severity-high">致命度: 高</span>
+              </th>
+              <td>Allocation・Novation・Compression の同一 Fat <code>WorkflowStep</code> が複数ストリームへ重複保存され、容量膨張・部分失敗時の不整合・Projection での二重計上を招く。</td>
+              <td>複数取引に跨る CDM <code>BusinessEvent</code> を、そのまま素朴な「1取引＝1ストリーム」へコピー追記している。</td>
+              <td>親取引または横断イベント用の独立ストリームに1回だけ原子追記し、関係する子・対象取引とは <code>BusinessEvent.instruction[].before</code> の <code>TradeState</code> 参照（<code>[metadata reference]</code>）で結ぶ。</td>
+              <td><a href="../lessons/0003-stream-boundary-design.html">レッスン3</a>, レッスン8</td>
+            </tr>
+            <tr>
+              <th scope="row">
+                一意制約なしの事前チェック依存による Lost Update
+                <br><span class="severity-tag severity-high">致命度: 高</span>
+              </th>
+              <td>同一ストリームへ並行リクエストが集中した際に同じ <code>stream_version</code> が重複追記されるか、先着トランザクションの更新を無視した不整合イベントが混入する。</td>
+              <td><code>UNIQUE(stream_id, stream_version)</code> を置かず、アプリ側の事前 <code>SELECT MAX(stream_version)</code> チェックだけで次バージョンを決めている（MVCC 下のレースコンディション）。</td>
+              <td><code>UNIQUE(stream_id, stream_version)</code> を最終防衛線として定義し、衝突時は番号繰り上げではなく最新ストリームを再 Load して Decide から再検証するか競合エラーを返す。</td>
+              <td><a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <code>stream_version</code> と <code>previousWorkflowStep</code> の混同
+                <br><span class="severity-tag severity-mid">致命度: 中</span>
+              </th>
+              <td>新規ワークフロー開始ステップに無関係な前ステップを参照させたり、逆に <code>previous_step_id</code> への一律な一意制約で正当な並行承認・再提案まで拒否してしまう。</td>
+              <td>ストレージ層の物理連番（<code>stream_version</code>）と、CDM ドメイン層の業務ワークフロー連鎖（<code>previousWorkflowStep</code>）を同一視している。</td>
+              <td>物理直列化は <code>UNIQUE(stream_id, stream_version)</code>、業務連鎖の妥当性は Decide 層へ責務分離し、<code>previous_step_id</code> の部分一意制約は業務上「単一分岐のみ許可」と確定した場合だけ検討する。</td>
+              <td><a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                Write 側 Event Store への検索用インデックス過剰追加
+                <br><span class="severity-tag severity-mid">致命度: 中</span>
+              </th>
+              <td>巨大な Fat <code>WorkflowStep</code> の追記ごとに多数の業務カラム・GIN インデックス更新が走り、書き込み遅延・ストレージ肥大・ロック競合が悪化する。</td>
+              <td>画面検索や集計要件を Read Model へ逃がさず、Write 側の <code>events</code> テーブルへ検索用カラム昇格や全面 GIN インデックスを積み増している。</td>
+              <td><code>events</code> の昇格カラムは排他制御・Load・重複排除・ルーティング用の最小項目に絞り、業務検索用の正規化テーブルとインデックスは非同期 Read Model 側で管理する。</td>
+              <td><a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a>, レッスン6</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>今後の追記予定</h2>
+      <p class="status-planned">レッスン5: CDM アップグレード時の過去イベント読込不能 — レッスン7: コミット順序と採番順序の可視性ギャップによるイベント欠損 — レッスン8: 非冪等 Projection の二重適用 — レッスン11: Dual-Write 破綻 — レッスン12: ホットパーティション・順序崩壊 — レッスン14: Poison Pill によるコンシューマ停止</p>
+    </section>
+
+    <footer class="lesson-footer">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>関連リファレンス</h4>
+          <ul>
+            <li><a href="glossary.html">用語集</a></li>
+            <li><a href="decision-matrix.html">設計判断マトリクス</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>レッスン</h4>
+          <ul>
+            <li><a href="../lessons/0001-pure-event-sourcing-fundamentals.html">レッスン1: 純粋な Event Sourcing の本質と位置づけ</a></li>
+            <li><a href="../lessons/0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2: CDM <code>WorkflowStep</code> &times; Fat Event 方式と非同期 CQRS</a></li>
+            <li><a href="../lessons/0003-stream-boundary-design.html">レッスン3: Event Stream の正体とストリーム境界の設計</a></li>
+            <li><a href="../lessons/0004-rdb-event-store-schema-and-concurrency.html">レッスン4: RDB Event Store の論理構造と排他制御</a></li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

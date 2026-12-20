@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>レッスン1: 純粋な Event Sourcing の本質と位置づけ — CDM &times; Event Sourcing / CQRS 設計講座</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+  <script src="../assets/quiz.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <nav class="site-nav" aria-label="コースナビゲーション">
+      <a class="nav-brand" href="index.html">CDM &times; Event Sourcing / CQRS 設計講座</a>
+      <div class="nav-links">
+        <a href="index.html">カリキュラム</a>
+        <a href="0001-pure-event-sourcing-fundamentals.html" aria-current="page">レッスン1</a>
+        <a href="0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2</a>
+        <a href="0003-stream-boundary-design.html">レッスン3</a>
+        <a href="0004-rdb-event-store-schema-and-concurrency.html">レッスン4</a>
+        <a href="../reference/glossary.html">用語集</a>
+        <a href="../reference/decision-matrix.html">設計判断マトリクス</a>
+        <a href="../reference/failure-modes.html">障害モード一覧</a>
+      </div>
+    </nav>
+
+    <header class="lesson-header">
+      <div class="meta-badges">
+        <span class="badge badge-accent">Phase 1: 基盤モデルと Write 側</span>
+        <span class="badge badge-accent">Lesson 01 / 16</span>
+        <span class="badge">所要 15〜20分</span>
+        <span class="badge">汎用基礎（CDM 非依存）</span>
+      </div>
+      <h1>純粋な Event Sourcing の本質と位置づけ</h1>
+      <p class="lesson-subtitle">まず CDM 固有の話を脇に置き、Event Sourcing の基本原則と「CRUD＋変更ログ」「CRUD＋状態のバージョニング」との明確な線引き、さらに Event-Driven 4類型を整理します。</p>
+    </header>
+
+    <div class="goal-box">
+      <div class="goal-label">このレッスンで得る1つの確かな前進</div>
+      <p>純粋な Event Sourcing の仕組み（イベント列からの状態再現）を説明でき、<strong>「CRUD＋変更ログ」「CRUD＋状態のバージョニング」「Event Sourcing」の3方式</strong>および <strong>Event-Driven 4類型</strong>を、要件に応じて明確に使い分けられる。</p>
+    </div>
+
+    <!-- Section 1 -->
+    <section>
+      <h2><span class="section-num">01</span>正本（System of Record）の逆転と状態再現の原則</h2>
+      <p>
+        Event Sourcing を一言でいうなら、<strong>「現在の状態」ではなく「状態を変えた過去の事実の並び」を唯一の正本（System of Record）にする設計</strong>です。Martin Fowler は古典的定義として次のように述べています。
+      </p>
+
+      <blockquote>
+        <p>アプリケーションの状態に対するあらゆる変更をイベントオブジェクトとして捉え、それらを適用された順序のまま、アプリケーション状態と同じ生存期間にわたって保存すること。</p>
+        <cite>— Martin Fowler, <a href="https://martinfowler.com/eaaDev/EventSourcing.html" target="_blank" rel="noopener noreferrer">"Event Sourcing"</a>（要旨訳）<span class="citation"><a href="#ref-1">[1]</a></span></cite>
+      </blockquote>
+
+      <p>
+        純粋な Event Sourcing では、まず汎用的な口座モデルの例で考えると直感的です。残高を <code>UPDATE balance = 70</code> と上書きする代わりに、<strong>起きた事実を表す最小限のイベント（Thin Event）</strong>を過去形で追記専用（Append-only）に保存します。
+      </p>
+      <ul>
+        <li><code>#1 AccountOpened(initialBalance: 0)</code></li>
+        <li><code>#2 MoneyDeposited(amount: 100)</code></li>
+        <li><code>#3 MoneyWithdrawn(amount: 30)</code></li>
+      </ul>
+      <p>
+        現在の残高を知りたいときは、初期状態からこれらのイベントを発生順に適用（<strong>畳み込み / リプレイ / Fold</strong>）して <code>0 + 100 &minus; 30 = 70</code> を導出します。Fowler が示す通り、Event Store が唯一の正本であれば、現在状態はそこから作られる派生データに立場が逆転します<span class="citation"><a href="#ref-1">[1]</a></span>。この構造から次の3つの性質が自然に生まれます。
+      </p>
+      <ol>
+        <li><strong>任意時点の状態再現（時間旅行）</strong>：<code>#2</code> まで適用すれば「あの時点の残高 <code>100</code>」を厳密に再現できます。</li>
+        <li><strong>正本と一致した監査証跡</strong>：イベント列が正本であるため、別枠ログとの乖離が生じません。</li>
+        <li><strong>新しい派生ビューの後付け</strong>：後から「入金回数だけの集計ビュー」「日次残高推移ビュー」を追加したくなっても、同じイベント列から構築できます。</li>
+      </ol>
+
+      <figure class="diagram-figure">
+        <svg viewBox="0 0 760 220" role="img" aria-labelledby="diag-l1-title diag-l1-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="diag-l1-title">純粋な Event Sourcing におけるイベント列からの状態再現</title>
+          <desc id="diag-l1-desc">Event Store に積まれた AccountOpened, MoneyDeposited, MoneyWithdrawn を先頭から適用して現在状態 残高70 や過去時点 残高100、さらに別用途の派生ビューを導出する図。</desc>
+          <defs>
+            <marker id="arrow-l1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f4e5f"/>
+            </marker>
+            <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#216e4e"/>
+            </marker>
+          </defs>
+
+          <!-- Event Store Container -->
+          <rect x="14" y="16" width="465" height="92" rx="8" fill="#eef4f6" stroke="#1f4e5f" stroke-width="1.5"/>
+          <text x="28" y="38" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f4e5f">Event Store（唯一の正本・追記専用 / Thin Event）</text>
+
+          <!-- Events -->
+          <rect x="28" y="50" width="132" height="44" rx="5" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.2"/>
+          <text x="94" y="69" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#1e2320">#1 AccountOpened</text>
+          <text x="94" y="84" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#555d58">初期値: 0</text>
+
+          <line x1="160" y1="72" x2="178" y2="72" stroke="#1f4e5f" stroke-width="1.5" marker-end="url(#arrow-l1)"/>
+
+          <rect x="181" y="50" width="132" height="44" rx="5" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.2"/>
+          <text x="247" y="69" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#1e2320">#2 MoneyDeposited</text>
+          <text x="247" y="84" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#555d58">金額: +100</text>
+
+          <line x1="313" y1="72" x2="331" y2="72" stroke="#1f4e5f" stroke-width="1.5" marker-end="url(#arrow-l1)"/>
+
+          <rect x="334" y="50" width="132" height="44" rx="5" fill="#ffffff" stroke="#1f4e5f" stroke-width="1.2"/>
+          <text x="400" y="69" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#1e2320">#3 MoneyWithdrawn</text>
+          <text x="400" y="84" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#555d58">金額: &minus;30</text>
+
+          <!-- Replay Arrow to Current State -->
+          <line x1="479" y1="72" x2="532" y2="72" stroke="#216e4e" stroke-width="1.8" marker-end="url(#arrow-ok)"/>
+          <text x="506" y="61" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="600" fill="#216e4e">順次適用</text>
+          <text x="506" y="86" text-anchor="middle" font-family="sans-serif" font-size="8.8" fill="#555d58">(Replay)</text>
+
+          <!-- Current State -->
+          <rect x="536" y="34" width="208" height="68" rx="7" fill="#e6f4ed" stroke="#216e4e" stroke-width="1.5"/>
+          <text x="640" y="57" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#216e4e">現在状態（派生）</text>
+          <text x="640" y="79" text-anchor="middle" font-family="monospace" font-size="14" font-weight="700" fill="#164933">残高 = 70</text>
+          <text x="640" y="94" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#555d58">削除しても #1〜#3 から再構築可能</text>
+
+          <!-- Past point reproduction -->
+          <path d="M 247 94 L 247 136" fill="none" stroke="#1f4e5f" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-l1)"/>
+          <rect x="135" y="139" width="224" height="58" rx="6" fill="#f7f4ec" stroke="#b6ae9d" stroke-width="1.2"/>
+          <text x="247" y="160" text-anchor="middle" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#1e2320">過去時点の再現（#2 まで適用）</text>
+          <text x="247" y="179" text-anchor="middle" font-family="monospace" font-size="12" fill="#1f4e5f">残高 = 100</text>
+
+          <!-- Another derived view -->
+          <path d="M 400 94 L 400 168 L 532 168" fill="none" stroke="#216e4e" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-ok)"/>
+          <rect x="536" y="139" width="208" height="58" rx="6" fill="#ffffff" stroke="#216e4e" stroke-width="1.2"/>
+          <text x="640" y="160" text-anchor="middle" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#216e4e">別用途の派生ビュー（後付け可）</text>
+          <text x="640" y="179" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#555d58">取引回数: 3回 / 累計入金: 100</text>
+        </svg>
+        <figcaption>図1：純粋な Event Sourcing のメンタルモデル。状態を上書きするのではなく、最小限の業務事実（Thin Event）を追記し、適用（Replay / Fold）で現在状態・過去時点状態・別用途ビューをすべて導出する。</figcaption>
+      </figure>
+    </section>
+
+    <!-- Section 2 -->
+    <section>
+      <h2><span class="section-num">02</span>3方式の比較：変更ログ vs 状態のバージョニング vs Event Sourcing</h2>
+      <p>
+        実務で「履歴を残したい」と言われたとき、比較対象になるのは別枠の変更ログだけではありません。RDB 設計でよく検討される選択肢は、<strong>同一トランザクションで世代付きの状態スナップショット行を保持する「CRUD＋状態のバージョニング（Temporal Table 方式）」</strong>です。3つの方式を正確に並べると、設計判断の軸を整理できます。
+      </p>
+
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 18%;">比較軸</th>
+              <th style="width: 26%;">① CRUD ＋ 変更ログ<br><span style="font-weight:400;font-size:0.82em;color:var(--ink-muted);">（監査ログ別枠記録）</span></th>
+              <th style="width: 28%;">② CRUD ＋ 状態のバージョニング<br><span style="font-weight:400;font-size:0.82em;color:var(--ink-muted);">（世代 / 有効期間テーブル）</span></th>
+              <th style="width: 28%;">③ Event Sourcing<br><span style="font-weight:400;font-size:0.82em;color:var(--ink-muted);">（不変イベント列が正本）</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">正本（System of Record）</th>
+              <td>現在状態テーブル（行を上書き）</td>
+              <td>世代付き状態テーブル（同一トランザクションで新世代行を追記）</td>
+              <td>不変イベント列（Event Store）</td>
+            </tr>
+            <tr>
+              <th scope="row">保存するもの</th>
+              <td>最新状態 ＋ 副次的な項目変更ログ</td>
+              <td><strong>結果の状態（What）</strong>の各時点スナップショット</td>
+              <td><strong>業務上の事実・意図（Why / 何が起きたか）</strong></td>
+            </tr>
+            <tr>
+              <th scope="row">正本と履歴の整合</th>
+              <td>別枠書き込みだと例外・直接修正で<strong>乖離し得る</strong></td>
+              <td>同一トランザクション追記のため<strong>乖離は防げる</strong></td>
+              <td>イベント列のみが正本のため<strong>乖離しない</strong></td>
+            </tr>
+            <tr>
+              <th scope="row">強み・向いている要件</th>
+              <td>既存 CRUD に後付けしやすい（ただし再現保証は弱い）</td>
+              <td>単一エンティティの過去状態スナップショットを壊さず残す要件に最もシンプル</td>
+              <td>変更理由・提案〜却下の経緯、複数エンティティに跨る事実、多様な派生ビューの追加</td>
+            </tr>
+            <tr>
+              <th scope="row">限界・落とし穴</th>
+              <td>乖離した時点で履歴から真の状態を証明できない</td>
+              <td>結果値だけでは「なぜ変わったか」や却下経緯が欠落し、読み書きが単一構造に集中しやすい</td>
+              <td>状態復元・スキーマ進化・概念理解のコストが CRUD 系より高い</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <div class="callout-title">実務での線引き：「状態のバージョニングで十分か？」を先に問う</div>
+        <p>
+          <strong>「単一エンティティの過去時点の状態を壊さず残したい」だけなら、CRUD＋状態のバージョニングの方がシンプルで一般的です。</strong>Event Sourcing を選ぶ正当な理由が生まれるのは、「値が変わった<strong>業務上の意図（Why）</strong>・途中申請の却下経緯」「<strong>複数エンティティに跨る1つの業務事実</strong>」「同じ正本から<strong>用途別の読み取りビューを後から生やし続ける</strong>拡張性」まで求められるときです。
+        </p>
+      </div>
+    </section>
+
+    <!-- Section 3 -->
+    <section>
+      <h2><span class="section-num">03</span>「Event-Driven」4類型と CQRS の適用境界</h2>
+      <p>
+        設計レビューでもう1つ頻発する落とし穴が、「イベント駆動にしよう」という言葉のすれ違いです。Martin Fowler は <a href="https://martinfowler.com/articles/201701-event-driven.html" target="_blank" rel="noopener noreferrer">"What do you mean by 'Event-Driven'?"</a><span class="citation"><a href="#ref-3">[3]</a></span> で、この1語が実際には<strong>独立した4つのパターン</strong>を指し得ることを切り分けています。
+      </p>
+
+      <div class="table-wrap">
+        <table class="tufte-table">
+          <thead>
+            <tr>
+              <th style="width: 29%;">パターン</th>
+              <th style="width: 47%;">本質（何が起きるか）</th>
+              <th style="width: 24%;">よくある混同</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Event Notification</th>
+              <td>「何かが起きた」ことだけを最小限の情報（主に ID）で通知する。受信側は必要なら発行元へ詳細を取りに戻る。</td>
+              <td>データも届くと思い込みコールバック負荷を見落とす</td>
+            </tr>
+            <tr>
+              <th scope="row">Event-Carried State Transfer</th>
+              <td>変更後の状態データ一式をイベントに載せて配信する。受信側が自前複製を保持し、発行元への問い合わせを省く。</td>
+              <td>Event Sourcing と同一視してしまう</td>
+            </tr>
+            <tr>
+              <th scope="row">Event Sourcing</th>
+              <td>すべての状態変更を不変イベント列として保存し、そこを唯一の正本とする永続化パターン。</td>
+              <td>単なる監査ログや変更通知と混ぜて語る</td>
+            </tr>
+            <tr>
+              <th scope="row">CQRS</th>
+              <td>更新（Command）と参照（Query）でモデルと責務を分離するパターン。イベントを使わなくても成立し得る。</td>
+              <td>システム全体への必須セットと誤解する</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout callout-warn">
+        <div class="callout-title">警告：CQRS も Event Sourcing もシステム全体に広げない</div>
+        <p>
+          Martin Fowler は <a href="https://martinfowler.com/bliki/CQRS.html" target="_blank" rel="noopener noreferrer">"CQRS"</a><span class="citation"><a href="#ref-2">[2]</a></span> で、<strong>「大半のシステムにとって CQRS は危険な複雑性を増やす」</strong>と警告しています。導入するのは複雑な業務ルールや多様な読み取り負荷が実際に存在する<strong>特定の境界コンテキスト（Bounded Context）だけ</strong>とし、単純なマスタ管理は通常の CRUD や状態のバージョニングに留めるのが定石です。
+        </p>
+      </div>
+
+      <p>
+        ここまでで、純粋な Event Sourcing の基準点が整いました。次の <a href="0002-cdm-workflowstep-fat-event-and-async-cqrs.html"><strong>レッスン2</strong></a> では、いよいよこの基準点と対比しながら <strong>「FINOS CDM 6.34.0 の <code>WorkflowStep</code> ではなぜ Fat Event 方式 ＋ 非同期 CQRS を選ぶのか」</strong> へ踏み込みます。
+      </p>
+    </section>
+
+    <!-- Section 4: Interactive Exercises -->
+    <section class="exercise-section" id="exercises">
+      <h2><span class="section-num">04</span>インタラクティブ演習（全8問・即時フィードバック）</h2>
+      <p>
+        CDM を意識する前に、まず汎用的な設計判断として3方式と Event-Driven 4類型を適切に切り分けられるようにしましょう。選んだ瞬間に正誤と解説が表示されます。
+      </p>
+
+      <div class="quiz-scorebar">
+        <div class="score-stats">
+          <span data-quiz-score>回答済み 0 / 8 ・ 正解 0</span>
+          <span class="score-badge" data-quiz-status>未着手</span>
+        </div>
+        <button type="button" class="quiz-reset-btn" data-quiz-reset>演習をリセットして解き直す</button>
+      </div>
+
+      <!-- Exercise A: Classification -->
+      <h3>演習 A：概念の切り分け（4問）</h3>
+      <p>次の4つの設計説明がそれぞれどのパターンに該当するか選んでください。</p>
+
+      <div class="classify-list" data-quiz="classify">
+        <div class="classify-item" data-answer="CRUD＋変更ログ" data-explanation="現在状態テーブルが正本であり、変更ログは別テーブルへの副次記録です。別枠書き込みで状態と履歴が乖離するリスクを抱えます。">
+          <div class="classify-stem"><span class="classify-num">問1</span>現在状態テーブルを上書き更新しつつ、監査用の別テーブルへ変更項目を副次的に書き出す。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="CRUD＋変更ログ">CRUD＋変更ログ</button>
+            <button type="button" class="choice-btn" data-value="CRUD＋状態のバージョニング">CRUD＋状態のバージョニング</button>
+            <button type="button" class="choice-btn" data-value="Event Sourcing">Event Sourcing</button>
+            <button type="button" class="choice-btn" data-value="Event-Carried State Transfer">Event-Carried State Transfer</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+
+        <div class="classify-item" data-answer="CRUD＋状態のバージョニング" data-explanation="同一トランザクションで状態スナップショットの世代行を追記するため乖離は防げますが、記録されるのは「結果の状態（What）」が中心です。">
+          <div class="classify-stem"><span class="classify-num">問2</span>同一トランザクションでエンティティの新しい世代行を追記し、過去時点の状態スナップショットを保持する。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="CRUD＋変更ログ">CRUD＋変更ログ</button>
+            <button type="button" class="choice-btn" data-value="CRUD＋状態のバージョニング">CRUD＋状態のバージョニング</button>
+            <button type="button" class="choice-btn" data-value="Event Sourcing">Event Sourcing</button>
+            <button type="button" class="choice-btn" data-value="Event-Carried State Transfer">Event-Carried State Transfer</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+
+        <div class="classify-item" data-answer="Event Sourcing" data-explanation="「何が起きたか」の不変イベント列を唯一の正本とし、先頭からの適用（Replay / Fold）で現在状態を導出する点が Event Sourcing の本質です。">
+          <div class="classify-stem"><span class="classify-num">問3</span>何が起きたかを表す不変の業務事実列を唯一の正本とし、現在状態は先頭からの適用で再構築する。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="CRUD＋変更ログ">CRUD＋変更ログ</button>
+            <button type="button" class="choice-btn" data-value="CRUD＋状態のバージョニング">CRUD＋状態のバージョニング</button>
+            <button type="button" class="choice-btn" data-value="Event Sourcing">Event Sourcing</button>
+            <button type="button" class="choice-btn" data-value="Event-Carried State Transfer">Event-Carried State Transfer</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+
+        <div class="classify-item" data-answer="Event-Carried State Transfer" data-explanation="変更後の状態データ一式を載せて配信し、受信側が自前複製を持ってコールバックを不要にするのが Event-Carried State Transfer です。">
+          <div class="classify-stem"><span class="classify-num">問4</span>変更後の状態データ一式をイベントに載せて配信し、受信側が自前複製を持って問い合わせを省く。</div>
+          <div class="classify-buttons">
+            <button type="button" class="choice-btn" data-value="CRUD＋変更ログ">CRUD＋変更ログ</button>
+            <button type="button" class="choice-btn" data-value="CRUD＋状態のバージョニング">CRUD＋状態のバージョニング</button>
+            <button type="button" class="choice-btn" data-value="Event Sourcing">Event Sourcing</button>
+            <button type="button" class="choice-btn" data-value="Event-Carried State Transfer">Event-Carried State Transfer</button>
+          </div>
+          <div class="quiz-feedback" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <!-- Exercise B: Architecture Decision Quiz -->
+      <h3>演習 B：方式選定クイズ（2問）</h3>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="1">
+        <div class="quiz-meta">問1 ・ 過剰適用を避ける判断</div>
+        <div class="quiz-prompt">商品価格マスタについて「先月1日時点の価格を正確に照会したい」という要件がある。変更理由は自由記述メモで足り、他ビューへの派生も不要な場合、最も妥当な方式はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="別処理の監査ログだけで過去価格を復元する方式は、更新本体との乖離リスクがあり正確な時点照会の保証が弱くなります。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">更新行を上書きして別処理の監査ログだけで過去価格を復元する方式</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="単一エンティティの過去時点スナップショットを壊さず残す要件では、同一トランザクションで世代行を追記する状態のバージョニングがシンプルで信頼性も高い選択です。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">同一トランザクションで価格状態の世代行を追記するバージョニング</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="変更の業務経緯や多様な派生ビューが不要なマスタに Event Sourcing ＋ 非同期 CQRS を導入すると、設計・運用の複雑性だけが過剰になります。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">全商品マスタを不変のイベント列と非同期ビュー分離で構築する方式</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="Event Notification は変更を他システムへ伝える仕組みであり、自システム内に過去価格を正確に保存・照会する要件の解決にはなりません。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">価格変更の通知識別子だけを配信して毎回発行元へ照会し直す方式</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="2">
+        <div class="quiz-meta">問2 ・ 正本の定義</div>
+        <div class="quiz-prompt">Event Sourcing における「正本（System of Record）」と「現在状態」の関係を最も正確に言い表しているものはどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="現在状態を正本にしイベント列を補助に置くのは CRUD＋ログの考え方であり、Event Sourcing では立場が逆です。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">現在状態のテーブルが正本でありイベント列は検索補助のキャッシュ</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="2つの独立した正本を並列に持つと矛盾時にどちらが真か決められなくなります。正本は常に1つです。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">現在状態とイベント列の双方を独立した正本として並列に管理する形</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="不変のイベント列が唯一の正本であり、現在状態はイベントを順番に適用して得られる派生結果（いつでも再構築可能）です。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">不変のイベント列が唯一の正本であり現在状態は適用で作る派生結果</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="Fowler の定義にある通り、イベント列はアプリケーション状態と同じ生存期間にわたって保持されます。一時記録ではありません。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">イベント列は外部連携用の一時記録であり確定後は現在状態へ移す形</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <!-- Exercise C: Failure Scenario Diagnosis -->
+      <h3>演習 C：障害・破綻シナリオ診断（2問）</h3>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="3">
+        <div class="quiz-meta">問1 ・ CRUD＋変更ログの罠</div>
+        <div class="quiz-prompt">あるチームは「現行テーブルを UPDATE し、成功後に別処理で変更ログテーブルへ書く」構成を採った。運用後に生じやすい構造的な問題はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="現行テーブルの主キー参照は通常 CRUD の得意領域であり、ここが大きく遅くなるわけではありません。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">現行テーブルの主キー参照が大きく遅くなり通常処理が破綻する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="現行テーブルを同期 UPDATE してそこを読んでいるため、あらゆる読み取り画面で常に反映遅延が起きる構造ではありません。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">あらゆる読み取り画面で常に結果整合性の反映遅延が発生し続ける</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="正本が現行テーブルであるため、起動時に全イベントをリプレイして復元する構成にはなっていません。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">全イベントの起動時リプレイが重くなりシステム再起動に失敗する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="本体更新後の別枠書き込みは、障害・例外・直接修正により乖離リスクを抱え、変更ログから真の状態を再現・証明できなくなります。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">現在状態と変更ログが乖離し履歴から真の状態を再現できなくなる</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+
+      <article class="quiz-card" data-quiz="choice" data-correct="0">
+        <div class="quiz-meta">問2 ・ 状態のバージョニングの限界</div>
+        <div class="quiz-prompt">あるチームは「CRUD＋状態のバージョニング」を採用し、取引テーブルの最新スナップショット行を世代管理している。後から「値が変わった理由（一部解約か誤入力訂正か）や却下された変更申請の経緯まで厳密に監査・再計算したい」という要件が加わったとき、最初にぶつかる限界はどれか？</div>
+        <div class="quiz-choices">
+          <button type="button" class="choice-btn" data-index="0" data-explanation="世代管理されるのは「結果の状態（What）」のスナップショットなので、どんな業務イベント（意図）で変わったか、また却下された変更申請の経緯は状態モデルから欠落します。">
+            <span class="choice-marker">1</span>
+            <span class="choice-label">結果のスナップショット列だけでは変更の意図や却下経緯が欠落する</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="1" data-explanation="新世代行を追記するバージョニングであれば、過去世代行が自動的に上書きされることはありません。">
+            <span class="choice-marker">2</span>
+            <span class="choice-label">同一トランザクションで保存した過去世代の行が自動的に上書きされる</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="2" data-explanation="主キーと有効フラグ／バージョン番号を適切に張れば、最新世代の取得自体は通常の RDB で高速に行えます。">
+            <span class="choice-marker">3</span>
+            <span class="choice-label">最新世代のレコードを主キーと有効フラグで高速に取得できなくなる</span>
+          </button>
+          <button type="button" class="choice-btn" data-index="3" data-explanation="同一トランザクションで世代行を追記する設計であれば、別枠の変更ログと違い書き込み乖離自体は防げます。">
+            <span class="choice-marker">4</span>
+            <span class="choice-label">現在状態テーブルと過去世代テーブルの間で常に書き込み乖離が起きる</span>
+          </button>
+        </div>
+        <div class="quiz-feedback" aria-live="polite"></div>
+      </article>
+    </section>
+
+    <!-- Primary Sources -->
+    <section>
+      <div class="callout callout-source">
+        <div class="callout-title">おすすめ一次資料（Primary Sources）</div>
+        <p>本レッスンの土台となる英語一次資料です。特に最初の2本は原典のまま短時間で読める基本文献です。</p>
+        <ul>
+          <li><strong>推奨</strong>：<a href="https://martinfowler.com/eaaDev/EventSourcing.html" target="_blank" rel="noopener noreferrer">Event Sourcing — Martin Fowler</a>（正本・状態再現・監査ログの原典）</li>
+          <li><strong>推奨</strong>：<a href="https://martinfowler.com/articles/201701-event-driven.html" target="_blank" rel="noopener noreferrer">What do you mean by 'Event-Driven'? — Martin Fowler</a>（4パターンの明確な切り分け）</li>
+          <li><strong>補助</strong>：<a href="https://martinfowler.com/bliki/CQRS.html" target="_blank" rel="noopener noreferrer">CQRS — Martin Fowler</a>（導入条件と過剰適用の警告）</li>
+        </ul>
+      </div>
+
+      <div class="callout callout-teacher">
+        <div class="callout-title">先生（エージェント）への質問リマインダー</div>
+        <p>
+          演習のスコアや迷った問題、「自分の実務ケースだと状態のバージョニングと Event Sourcing のどちらが妥当か」といった疑問があればチャットで気軽に投げてください。納得できたら、続けて <a href="0002-cdm-workflowstep-fat-event-and-async-cqrs.html"><strong>レッスン2：FINOS CDM <code>WorkflowStep</code> &times; Fat Event 方式と非同期 CQRS を選ぶ理由</strong></a> へ進みましょう。
+        </p>
+      </div>
+    </section>
+
+    <!-- Citations List -->
+    <section>
+      <h2>出典一覧</h2>
+      <ol class="references-list">
+        <li id="ref-1"><a href="https://martinfowler.com/eaaDev/EventSourcing.html" target="_blank" rel="noopener noreferrer">Martin Fowler — Event Sourcing</a></li>
+        <li id="ref-2"><a href="https://martinfowler.com/bliki/CQRS.html" target="_blank" rel="noopener noreferrer">Martin Fowler — CQRS</a></li>
+        <li id="ref-3"><a href="https://martinfowler.com/articles/201701-event-driven.html" target="_blank" rel="noopener noreferrer">Martin Fowler — What do you mean by 'Event-Driven'?</a></li>
+      </ol>
+    </section>
+
+    <footer class="lesson-footer">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>関連リファレンス</h4>
+          <ul>
+            <li><a href="../reference/glossary.html">用語集（Glossary）</a></li>
+            <li><a href="../reference/decision-matrix.html">設計判断マトリクス</a></li>
+            <li><a href="../reference/failure-modes.html">落とし穴・障害モード一覧</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>次のレッスン</h4>
+          <ul>
+            <li><a href="0002-cdm-workflowstep-fat-event-and-async-cqrs.html">レッスン2：FINOS CDM <code>WorkflowStep</code> &times; Fat Event 方式と非同期 CQRS を選ぶ理由</a></li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>
